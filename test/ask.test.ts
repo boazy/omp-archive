@@ -3,13 +3,13 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
-import { ask, type AskDeps, type AskRequest, type Classification, type JudgeEvaluator, type LlmEvaluator, questionTerms, RunBudget } from "../src/ask";
+import { ask, type AskDeps, type AskRequest, type Classification, type JudgeEvaluator, questionTerms, RunBudget } from "../src/ask";
 import { SearchCache } from "../src/cache";
 import { Settings } from "../src/config";
 import { renderQuery } from "../src/display";
 import { EntryId, ModelId, SessionId, type Message } from "../src/domain";
 import type { Fact } from "../src/extract";
-import type { Pricing } from "../src/models";
+import type { ModelClient, Pricing } from "../src/models";
 import { preserve } from "../src/preserve";
 import { Store } from "../src/store";
 
@@ -51,8 +51,8 @@ function fakes(options: { pricing?: Pricing[]; costPerCall?: number; approve?: b
   let inFlight = 0;
   const classify = (content: string): Classification => content.includes("chosen") ? "direct" : content.includes("maybe") ? "alternative" : "irrelevant";
   const usage = { input: 0, output: 0, cost: 0 };
-  const llm: LlmEvaluator = {
-    pricing: options.pricing ?? [priced], usage,
+  const llm: ModelClient = {
+    pricing: options.pricing ?? [priced], usage, inferenceFor: () => ({}),
     async complete(_, input, decode, gate) {
       gate?.admit(answering);
       calls.llm++;

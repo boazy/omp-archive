@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { type Api, type AssistantMessage, completeSimple, type Model, retryTransientCompletion } from "@oh-my-pi/pi-ai";
+import { type Api, type AssistantMessage, completeSimple, type Model, retryTransientCompletion, type SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import {
@@ -46,8 +46,12 @@ export interface RetryGate {
 export type GatedComplete = <T>(system: string, input: string, decode: (text: string) => T, gate?: AttemptGate) =>
 	Promise<{ value: T; model: ModelId }>;
 
+type InferenceOptions = Pick<SimpleStreamOptions, "reasoning" | "disableReasoning">;
+
 export interface ModelClient {
 	complete: GatedComplete;
+	/** The provider options for this resolved model, independent of the role or alias naming it. */
+	inferenceFor(model: ModelId): InferenceOptions;
 	/** Prices of every candidate in attempt order, so a budget check can assume the most expensive fallback. */
 	pricing: Pricing[];
 	/** Tokens and billed cost of every reply so far, including replies that failed validation. */
@@ -90,6 +94,14 @@ export function parseSelector(selector: Selector): ParsedSelector {
 }
 
 type ThinkingLevel = Parameters<typeof concreteThinkingLevel>[0];
+
+function inferenceOptions(thinkingLevel: ThinkingLevel): InferenceOptions {
+	const level = concreteThinkingLevel(thinkingLevel);
+	return {
+		reasoning: toReasoningEffort(level),
+		disableReasoning: shouldDisableReasoning(level) || undefined,
+	};
+}
 
 export interface Candidate {
 	model: Model<Api>;
@@ -337,7 +349,13 @@ export async function openModelWith(plan: ModelPlan, backend: ModelBackend): Pro
 		throw error;
 	}
 	const usage: Usage = { input: 0, output: 0, cost: 0 };
-	return { complete: createComplete(candidates, backend, usage), pricing: candidates.map(pricingOf), usage, close: () => backend.close() };
+	return {
+		complete: createComplete(candidates, backend, usage),
+		inferenceFor: model => inferenceOptions(candidates.find(c => c.id === model)!.thinkingLevel),
+		pricing: candidates.map(pricingOf),
+		usage,
+		close: () => backend.close(),
+	};
 }
 
 /**
@@ -368,7 +386,7 @@ export async function openOmp(): Promise<ModelBackend & { registry: ModelRegistr
 			find: (provider, id) => registry.find(provider, id),
 			async send(model, { system, input, thinkingLevel }, retries) {
 				if (!(await registry.getApiKey(model))) return undefined;
-				const level = concreteThinkingLevel(thinkingLevel);
+				const inference = inferenceOptions(thinkingLevel);
 				// The latest reply; a retry replaces it, so it is billed here rather than by the caller.
 				let replaced: AssistantMessage | undefined;
 				return withCredentialRedaction(true, () =>
@@ -387,8 +405,7 @@ export async function openOmp(): Promise<ModelBackend & { registry: ModelRegistr
 								},
 								{
 									apiKey: registry.resolver(model),
-									reasoning: toReasoningEffort(level),
-									disableReasoning: shouldDisableReasoning(level) || undefined,
+									...inference,
 								},
 							);
 						},

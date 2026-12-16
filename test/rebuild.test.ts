@@ -49,7 +49,7 @@ function client(pricing: Pricing[], fail: string[] = [], calls: string[] = []): 
     const facts = source ? [{ ref: "f1", kind: "recommendation", subject: "Pick", content: `Pick the quiet ${request.title}.`, status: "proposed", sources: [source] }] : [];
     return { model, value: decode(JSON.stringify({ summary: `About ${request.title}`, tags: ["home"], facts })) };
   };
-  return async () => ({ complete, pricing, usage: { input: 0, output: 0, cost: 0 }, close() {} });
+  return async () => ({ complete, pricing, inferenceFor: () => ({}), usage: { input: 0, output: 0, cost: 0 }, close() {} });
 }
 
 const priced: Pricing[] = [{ model, known: true, input: 1, output: 4 }, { model: ModelId.parse("example/backup"), known: true, input: 3, output: 9 }];

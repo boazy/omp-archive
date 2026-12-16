@@ -5,7 +5,7 @@ import type { Engine, Settings } from "./config";
 import { InvalidReply, type ModelId } from "./domain";
 import { errorMessage } from "./errors";
 import { FactId, filler } from "./ids";
-import type { AttemptGate, GatedComplete, Pricing, Usage } from "./models";
+import type { AttemptGate, ModelClient, Pricing, Usage } from "./models";
 import { concepts } from "./query";
 import type { ContextView, FactFilters, FactRecord, Store } from "./store";
 
@@ -56,16 +56,8 @@ export interface JudgeEvaluator {
   close(): void | Promise<void>;
 }
 
-export interface LlmEvaluator {
-  complete: GatedComplete;
-  /** Prices of every candidate in attempt order. */
-  pricing: Pricing[];
-  usage: Usage;
-  close(): void | Promise<void>;
-}
-
 export interface AskDeps {
-  llm(): Promise<LlmEvaluator>;
+  llm(): Promise<ModelClient>;
   judge(): Promise<JudgeEvaluator>;
   cache?: SearchCache;
   /** Asks the user to approve a costly run; must reject at once when nobody can answer. */
@@ -256,7 +248,8 @@ export async function ask(store: Store, request: AskRequest, settings: Settings,
           }
           if (batch.length) batches.push(batch);
         }
-        const keyOf = (input: string, model: ModelId) => cacheKey({ v: RUBRIC_VERSION, kind: "batch", model, input });
+        const keyOf = (input: string, model: ModelId) =>
+          cacheKey({ v: RUBRIC_VERSION, kind: "batch", model, inference: llm.inferenceFor(model), input });
         const uncached: { batch: number[]; input: string; size: AttemptSize }[] = [];
         for (const batch of batches) {
           const input = JSON.stringify({ question, facts: batch.map(i => inputs[i]) });

@@ -1,7 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import type { Api, AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { EntryId, type Message, ModelId, type ModelPlan, Selector } from "../src/domain";
+import { ask } from "../src/ask";
+import { SearchCache } from "../src/cache";
+import { Settings as ArchiveSettings } from "../src/config";
+import { Store } from "../src/store";
+import { EntryId, type Message, ModelId, type ModelPlan, Selector, SessionId } from "../src/domain";
 import { extract, type Fact } from "../src/extract";
 import { BudgetStop, Ledger, RunBudget } from "../src/budget";
 import { meteredChatJudge } from "../src/judge";
@@ -344,6 +348,51 @@ test("a corrected chat judgment bills both tries and gives the SDK answer", asyn
 	expect(result.answers.relevance.choice).toBe("direct");
 	expect(ledger.requests).toBe(2);
 	expect(budget.unpriced).toBe(2);
+});
+
+test.each([false, true])("smol cache follows the answering model's resolved effort (fallback=%s)", async fallback => {
+	const store = new Store(":memory:");
+	const cache = new SearchCache(":memory:");
+	const settings = ArchiveSettings.parse({});
+	const source: Message = { id: EntryId.parse("a"), role: "assistant", text: "Choose linen.", timestamp: 1, parent: null };
+	const target = { ...haiku, reasoning: true };
+	try {
+		store.save({ id: SessionId.parse("fabric"), project: "/example", title: "Fabric", file: "fixture",
+			created: 1, modified: 1, messages: [source] },
+			[{ ...source, originalBytes: source.text.length, preservation: "verbatim" }], {
+				summary: "Fabric", tags: [], models: [],
+				facts: [{ kind: "decision", status: "confirmed", subject: "Fabric", content: source.text, sources: [source.id] }],
+			});
+		const run = async (effort: string) => {
+			const selector = `anthropic/claude-haiku-4-5${effort}`;
+			const backend = fakeBackend({
+				modelRoles: { smol: fallback ? "google/gemini-3.5-flash" : selector },
+				"retry.fallbackChains": { smol: fallback ? [selector] : [] },
+			}, [target, flash], {
+				send: async (m, request) => {
+					if (m.id === flash.id) return undefined;
+					const classification = request.thinkingLevel === "high" ? "direct" : "supporting";
+					return reply(JSON.stringify({ results: [{ id: "1", class: classification }] }));
+				},
+			});
+			return ask(store, { question: "Which fabric?", engine: "smol", filters: {}, keywords: [], limit: 1,
+				deep: false, context: false }, settings, {
+				cache, llm: () => openModelWith(plan("@smol"), backend),
+				judge: async () => { throw new Error("Unexpected judge"); }, confirm: async () => false,
+			});
+		};
+		expect((await run(":low")).results[0].class).toBe("supporting");
+		const high = await run(":high");
+		expect(high.explain.cacheHits).toBe(0);
+		expect(high.results[0].class).toBe("direct");
+		expect((await run(":high")).explain.cacheHits).toBe(1);
+		expect((await run(":low")).explain.cacheHits).toBe(1);
+		expect((await run("")).explain.cacheHits).toBe(0);
+		expect((await run(":off")).explain.cacheHits).toBe(0);
+	} finally {
+		cache.close();
+		store.close();
+	}
 });
 
 test("openModelWith closes the backend when the plan cannot resolve", async () => {

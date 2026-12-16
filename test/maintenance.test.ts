@@ -1,5 +1,6 @@
+import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -17,6 +18,7 @@ async function sandbox(title: string) {
     { type: "message", id: "01234567", timestamp, parentId: null, message: { role: "user", content: "Hi", timestamp: Date.parse(timestamp) } },
   ].map(row => JSON.stringify(row)).join("\n") + "\n");
   return {
+    database: join(home, "data/omp-archive/archive.sqlite"),
     run(request: Record<string, unknown> | string) {
       const payload = typeof request === "string" ? request
         : JSON.stringify({ dryRun: false, extract: false, text: false, olderThan: 0, ...request });
@@ -52,6 +54,47 @@ test("machine maintain prints only archive JSON lines and nothing when unchanged
   expect(again.code).toBe(0);
   expect(again.out).toBe("");
 }, 30000);
+
+test("scans and maintenance leave older and failed extractions to 'fact rebuild'; the source list names each state", async () => {
+  using box = await sandbox("A fixture");
+  const status = () => (JSON.parse(box.run({ command: "list" }).out) as { archive: string }[]).map(row => row.archive);
+  const set = (sql: string) => { const db = new Database(box.database); db.run(sql); db.close(); };
+  expect(box.run({ command: "import" }).code).toBe(0);
+  expect(status()).toEqual(["messages only"]);
+  expect(box.run({ command: "scan", extract: true, text: true }).out).toContain("1 session to archive:");
+
+  for (const [sql, state, hint] of [
+    ["UPDATE sessions SET extraction_status='complete',extraction_version=0", "older extraction", "'ompa fact rebuild --outdated'"],
+    ["UPDATE sessions SET extraction_status='failed',extraction_error='example failure'", "failed", "'ompa fact rebuild --failed'"],
+  ]) {
+    set(sql);
+    expect(status()).toEqual([state]);
+    expect(box.run({ command: "list", text: true }).out).toContain(hint);
+    expect(box.run({ command: "scan", extract: true, text: true }).out)
+      .toContain("No sessions need archiving.\n1 session is already archived and unchanged.");
+    const maintain = box.run({ command: "maintain", extract: true });
+    expect(maintain.code).toBe(0);
+    expect(maintain.out).toBe("");
+  }
+}, 60000);
+
+test("an archive in an obsolete format is reported, never upgraded or replaced", async () => {
+  using box = await sandbox("A fixture");
+  mkdirSync(join(box.database, ".."), { recursive: true });
+  const old = new Database(box.database, { create: true });
+  old.exec("CREATE TABLE sessions(id TEXT PRIMARY KEY, title TEXT); INSERT INTO sessions VALUES('a','Old'); PRAGMA user_version=2");
+  old.close();
+  const before = readFileSync(box.database);
+  for (const request of [{ command: "scan", text: true }, { command: "list" }, { command: "import" }, { command: "import", dryRun: true },
+    { command: "maintain", text: true }]) {
+    const result = box.run(request);
+    expect(result.code).toBe(1);
+    expect(result.err.trim().split("\n")).toHaveLength(1);
+    expect(result.err).toContain("format 2");
+  }
+  expect(readFileSync(box.database).equals(before)).toBe(true);
+  expect(readdirSync(join(box.database, ".."))).toEqual(["archive.sqlite"]);
+}, 60000);
 
 test("invalid requests fail with one short message", async () => {
   using box = await sandbox("A fixture");

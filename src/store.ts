@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { existsSync, mkdirSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { EntryId, type Conversation, type Message, type ModelId, SessionId } from "./domain";
 import { promptVersion, type Fact, type Knowledge, type RelationType } from "./extract";
@@ -7,7 +7,7 @@ import { FactId, factSlug, type FactSlug, type SessionSlug, titleSlugs } from ".
 import type { SavedMessage } from "./preserve";
 import type { DateRange } from "./dates";
 import { type Concept, matchConcepts, type Params, rankingExpression, Where } from "./query";
-import { migrate, needsMigration, pickSessionSlug, reverse, SchemaError, uniqueSlug } from "./schema";
+import { initializeSchema, pickSessionSlug, reverse, SCHEMA_VERSION, SchemaError, uniqueSlug } from "./schema";
 
 // These ordinal values are part of the file format. Append new levels, never reorder them.
 const efforts = ["off", "minimal", "low", "medium", "high", "xhigh", "max", "persistent"] as const;
@@ -184,6 +184,10 @@ export interface ArchivedMessage {
 
 const extractionStatuses = ["complete", "outdated", "failed", "none"] as const;
 export type ExtractionStatus = (typeof extractionStatuses)[number];
+
+// Prompt changes affect the state of the extracted facts, never the freshness of the source.
+const extractionState = `CASE WHEN extraction_status='complete' AND coalesce(extraction_version,0)<${promptVersion}
+  THEN 'outdated' ELSE extraction_status END`;
 /** Continuations shown per anchor and facts per context, so a busy fork cannot flood the output. */
 const BRANCH_LIMIT = 8;
 const FACT_LIMIT = 40;
@@ -263,56 +267,54 @@ function normalizeClaim(text: string) {
 export class Store {
   private db: Database;
 
-  /** Opens and, when needed, upgrades the archive. A query may be the first command after an update. */
-  constructor(file: string, readonly = false) {
-    if (file === ":memory:") {
-      this.db = Store.connect(file, false);
-      migrate(this.db);
-      return;
-    }
-    if (!readonly) mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-    this.db = Store.connect(file, readonly);
-    if (needsMigration(this.db)) {
-      this.db.close();
-      Store.upgrade(file);
-      this.db = Store.connect(file, readonly);
-    }
+  /** Snapshot an explicit benchmark input without leaving any private temporary files. */
+  static snapshot(file: string) {
+    const source = new Store(file, true);
+    try { return new Store(source.db.serialize(), true); }
+    finally { source.close(); }
   }
 
-  private static connect(file: string, readonly: boolean) {
-    const db = new Database(file, { readonly, create: !readonly, strict: true });
-    db.exec("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000");
-    return db;
-  }
-
-  /** Upgrades the archive in one transaction after keeping a private copy of the previous format beside it. */
-  private static upgrade(file: string) {
-    let db: Database | undefined;
+  /** Only initialize an empty database. Queries and previews never migrate a user's archive. */
+  constructor(file: string | Buffer, readonly = false) {
+    if (typeof file === "string") {
+      if (!readonly && file !== ":memory:") mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+      this.db = new Database(file, { readonly, create: !readonly, strict: true });
+    } else {
+      this.db = Database.deserialize(file, { readonly: true, strict: true });
+    }
     try {
-      db = Store.connect(file, false);
-      const version = db.query<{ user_version: number }, []>("PRAGMA user_version").get()!.user_version;
-      const backup = `${file}.v${version}.bak`;
-      if (version > 0 && !existsSync(backup)) {
-        const mask = process.umask(0o077);
-        try { db.run("VACUUM INTO ?", [backup]); } finally { process.umask(mask); }
+      this.db.exec("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000");
+      const { user_version: version } = this.db.query<{ user_version: number }, []>("PRAGMA user_version").get()!;
+      if (version === 0 && !readonly) initializeSchema(this.db);
+      else if (version !== SCHEMA_VERSION) {
+        const advice = version > SCHEMA_VERSION ? "Update ompa." :
+          "Keep a copy of this file. Move it aside and run 'ompa source import' to start a new archive from original sessions.";
+        throw new SchemaError(`Unsupported archive format ${version}. Expected format ${SCHEMA_VERSION}. ${advice}`);
       }
-      migrate(db);
     } catch (error) {
-      if (error instanceof SchemaError) throw error;
-      const reason = error instanceof Error ? error.message : String(error);
-      throw new Error(`Could not upgrade the archive at ${file}: ${reason}\nThe archive is unchanged. Close other ompa processes, check that the file is writable, and run the command again.`);
-    } finally {
-      db?.close();
+      this.db.close();
+      throw error;
     }
   }
 
   close() { this.db.close(); }
 
+  sourceStatus(info: { id: SessionId; modified: number }) {
+    const row = this.db.query<{ modified: number; state: ExtractionStatus }, [string]>(
+      `SELECT modified, ${extractionState} state FROM sessions WHERE id=?`).get(info.id);
+    if (!row) return "missing";
+    if (row.modified !== info.modified) return "outdated";
+    switch (row.state) {
+      case "complete": return "current";
+      case "none": return "messages only";
+      case "failed": return "failed";
+      case "outdated": return "older extraction";
+    }
+  }
+
   current(info: { id: SessionId; modified: number }, needFacts: boolean) {
-    const row = this.db.query("SELECT modified, extraction_version, extraction_status FROM sessions WHERE id=?").get(info.id) as
-      { modified: number; extraction_version: number | null; extraction_status: ExtractionStatus } | null;
-    return row?.modified === info.modified
-      && (!needFacts || (row.extraction_version === promptVersion && row.extraction_status === "complete"));
+    const status = this.sourceStatus(info);
+    return status !== "missing" && status !== "outdated" && !(needFacts && status === "messages only");
   }
 
   has(id: SessionId) {
@@ -385,9 +387,9 @@ export class Store {
     if (selection.session !== undefined) where.add("id=?", selection.session);
     else if (selection.failed) where.add("extraction_status='failed'");
     else if (selection.outdated) {
-      where.add("(extraction_status IN ('none','outdated') OR (extraction_status='complete' AND coalesce(extraction_version,0)<?))", promptVersion);
+      where.add(`(${extractionState}) IN ('none','outdated')`);
     }
-    return this.db.query<RebuildTarget, Params>(`SELECT id,slug,title,extraction_status status,
+    return this.db.query<RebuildTarget, Params>(`SELECT id,slug,title,${extractionState} status,
         (SELECT count(*) FROM messages WHERE session=s.id AND preservation='summarized') shortened
       FROM sessions s WHERE ${where} ORDER BY created,id`).all(...where.params);
   }
@@ -494,7 +496,7 @@ export class Store {
   }
 
   stats() {
-    return this.db.query<Stats, []>(`SELECT count(*) sessions, count(*) FILTER (WHERE extraction_status='complete') extracted,
+    return this.db.query<Stats, []>(`SELECT count(*) sessions, count(*) FILTER (WHERE (${extractionState})='complete') extracted,
       (SELECT count(*) FROM messages) messages, (SELECT count(*) FROM facts WHERE retired IS NULL) facts,
       (SELECT count(DISTINCT tag) FROM session_tags) tags FROM sessions`).get()!;
   }
@@ -727,14 +729,14 @@ export class Store {
       (SELECT count(*) FROM facts WHERE retired IS NULL) facts`).get()!;
     const extraction = Object.fromEntries(extractionStatuses.map(status => [status, 0])) as Record<ExtractionStatus, number>;
     for (const row of db.query<{ status: ExtractionStatus; n: number }, []>(
-      "SELECT extraction_status status,count(*) n FROM sessions GROUP BY 1").all()) extraction[row.status] = row.n;
+      `SELECT ${extractionState} status,count(*) n FROM sessions GROUP BY 1`).all()) extraction[row.status] = row.n;
     const coverage: Coverage = { ...totals, extraction };
     if (!by) return coverage;
     const key = by === "month" ? "strftime('%Y-%m',m.timestamp/1000,'unixepoch','localtime')" : "s.project";
     const factKey = by === "month" ? "strftime('%Y-%m',f.timestamp/1000,'unixepoch','localtime')" : "s.project";
     const groups = db.query<Omit<CoverageGroup, "facts">, []>(`SELECT ${key} key,count(DISTINCT m.session) sessions,count(*) messages,
         min(m.timestamp) earliest,max(m.timestamp) latest,
-        count(DISTINCT CASE WHEN s.extraction_status='complete' THEN m.session END) extracted
+        count(DISTINCT CASE WHEN (${extractionState})='complete' THEN m.session END) extracted
       FROM messages m JOIN sessions s ON s.id=m.session GROUP BY 1 ORDER BY 1`).all();
     const facts = new Map(db.query<{ key: string; n: number }, []>(`SELECT ${factKey} key,count(*) n FROM facts f
       JOIN sessions s ON s.id=f.session WHERE f.retired IS NULL GROUP BY 1`).all().map(r => [r.key, r.n]));
@@ -753,7 +755,7 @@ export class Store {
     type Info = Omit<SessionView, "extraction_models" | "tags" | "messages"> & { extraction_models: string | null };
     // resolve() returned this ID, so the session row exists.
     const info = this.db.query<Info, [string]>(`SELECT id,slug,title,project,created,modified,archived,lineage,leaf,summary,
-      extraction_status,extraction_version,extraction_models FROM sessions WHERE id=?`).get(session)!;
+      ${extractionState} extraction_status,extraction_version,extraction_models FROM sessions WHERE id=?`).get(session)!;
     const rows = this.db.query<MessageRow, [string]>(`SELECT ${messageColumns(tree ? "substr(m.body,1,96)" : "m.body")}
       WHERE m.session=? ORDER BY m.id`).all(session);
     let selected = rows;

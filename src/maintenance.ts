@@ -90,7 +90,8 @@ async function main() {
     client ??= await openModel(settings.extraction);
     return client.complete(system, input, decode);
   } : undefined;
-  const tally: Tally = { total: sessions.length, recent: 0, current: 0, listed: 0, archived: 0, messages: 0, changed: 0, empty: 0, failed: 0 };
+  const tally: Tally = { total: sessions.length, recent: 0, current: 0, listed: 0, archived: 0, messages: 0, changed: 0, empty: 0,
+    failed: 0, factsFailed: 0 };
   const listing: string[] = [];
   const skip = (info: SessionInfo, reason: string) => {
     if (request.verbose && text) console.error(`Skipped ${info.id}: ${reason}`);
@@ -128,11 +129,13 @@ async function main() {
           try {
             knowledge = await extract(saved, settings.extraction.chunkBytes, complete, info.title);
           } catch (error) {
-            // A subsequent run retries missing facts. Don't replace an existing extraction on failure.
+            // The messages are saved and earlier facts stay. Only 'ompa fact rebuild --failed' retries the extraction.
             if (!store!.current(info, false)) save();
             const reason = `fact extraction failed: ${errorMessage(error)}`;
             store!.markFailed(info.id, reason);
-            throw new Error(reason);
+            tally.factsFailed++;
+            console.error(`${text ? "Could not extract facts for " : ""}${info.id}: ${clean(reason)}`);
+            continue;
           }
         }
         save(knowledge, knowledge && complete && !store!.has(info.id) ? await slugAlternatives(store!, knowledge, complete) : undefined);
@@ -155,10 +158,16 @@ async function main() {
   if (listing.length) console.log(`${count(listing.length, "session")} to archive:\n\n${listing.join("\n")}`);
   const lines = text && !quiet ? summary(request, tally, { days, dryRun, infer }) : [];
   if (lines.length) console.log(lines.join("\n"));
+  const problems: string[] = [];
   if (tally.failed) {
-    throw new Error(`${count(tally.failed, "session")} could not be fully archived. `
+    problems.push(`${count(tally.failed, "session")} could not be fully archived. `
       + "Their OMP session files are unchanged. Run the same command again to retry.");
   }
+  if (tally.factsFailed) {
+    problems.push(`${count(tally.factsFailed, "session")} ${tally.factsFailed === 1 ? "was" : "were"} archived without new facts `
+      + "because extraction failed. Run 'ompa fact rebuild --failed' to retry only those.");
+  }
+  if (problems.length) throw new Error(problems.join(" "));
 }
 
 const SLUG_ATTEMPTS = 2;
@@ -185,24 +194,29 @@ async function slugAlternatives(store: Store, knowledge: Knowledge, complete: Co
   return [];
 }
 
-/** Original OMP sessions and whether the archive holds their current version. */
+/** Original OMP sessions and what the archive holds for each of them. */
 function listSources(sessions: SessionInfo[], store: Store | undefined, text: boolean) {
   const rows = sessions.map(info => ({
     session: info.id, project: info.project, title: info.title, created: info.created, modified: info.modified,
-    archive: !store?.current(info, false) ? (store?.has(info.id) ? "outdated" : "missing")
-      : store.current(info, true) ? "current" : "messages only",
+    archive: store?.sourceStatus(info) ?? "missing",
   }));
   if (!text) { console.log(JSON.stringify(rows, null, 2)); return; }
   if (!rows.length) { console.log("No OMP sessions found."); return; }
   for (const row of rows) {
     console.log(`${row.session}\n  ${title(row)}\n  ${oneLine(row.project)}, last changed ${day(row.modified)}, archive: ${row.archive}\n`);
   }
-  console.log(`${count(rows.length, "session")}. Archive the missing or outdated ones with 'ompa source import'.`);
+  const has = (...statuses: string[]) => rows.some(row => statuses.includes(row.archive));
+  console.log([
+    `${count(rows.length, "session")}.`,
+    ...has("missing", "outdated") ? ["Archive the missing or outdated ones with 'ompa source import'."] : [],
+    ...has("messages only", "older extraction") ? ["Extract facts for the ones with no or older facts with 'ompa fact rebuild --outdated'."] : [],
+    ...has("failed") ? ["Retry the failed ones with 'ompa fact rebuild --failed'."] : [],
+  ].join(" "));
 }
 
 /** Session counts for one run. Each session is counted once, by the first reason that applies. */
 type Tally = { total: number; recent: number; current: number; listed: number; archived: number; messages: number;
-  changed: number; empty: number; failed: number };
+  changed: number; empty: number; failed: number; factsFailed: number };
 
 function summary(request: Request, t: Tally, run: { days: number; dryRun: boolean; infer: boolean }): string[] {
   const scope = request.session !== undefined ? "" : request.project ? ` in ${oneLine(request.project)}` : "";
@@ -221,7 +235,7 @@ function summary(request: Request, t: Tally, run: { days: number; dryRun: boolea
   }
   if (t.changed) lines.push(`Skipped ${count(t.changed, "session")} that changed during this run.`);
   if (t.empty) lines.push(`Skipped ${count(t.empty, "session")} with no messages.`);
-  if (!t.listed && !t.archived && !t.failed) {
+  if (!t.listed && !t.archived && !t.failed && !t.factsFailed) {
     if (!t.changed && !t.empty) lines.push(`No sessions${scope} need archiving.`);
     if (t.recent) lines.push(`${count(t.recent, "session")} changed in the last ${count(run.days, "day")}.`);
     if (t.current) lines.push(`${count(t.current, "session")} ${t.current === 1 ? "is" : "are"} already archived and unchanged.`);

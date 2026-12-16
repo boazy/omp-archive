@@ -1,15 +1,14 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Settings } from "../src/config";
 import { EntryId, ModelId, SessionId, type Conversation, type Message } from "../src/domain";
-import type { Fact, Knowledge } from "../src/extract";
+import { extract, promptVersion, type Fact, type Knowledge } from "../src/extract";
 import { FactId, titleSlugs } from "../src/ids";
 import { preserve } from "../src/preserve";
-import { migrateTo, SCHEMA_VERSION } from "../src/schema";
-import { concepts } from "../src/query";
+import { SCHEMA_VERSION } from "../src/schema";
 import { Store } from "../src/store";
 
 const settings = Settings.parse({});
@@ -98,61 +97,46 @@ test("fact numbers survive re-extraction of the same claim and are never reused"
   } finally { store.close(); }
 });
 
-/** A first-format archive with one extracted session, written the way the released version wrote it. */
-function versionOneArchive(file: string, broken = false) {
-  const db = new Database(file, { strict: true });
-  migrateTo(db, 1);
-  db.exec("PRAGMA foreign_keys=OFF");
-  db.run("INSERT INTO sessions VALUES('s-old','/home/reader','DESK: Standing desk height',1,5,6,NULL,'m2','Raised the desk.',1,'[\"example/small\"]')");
-  db.run("INSERT INTO sessions VALUES('s-raw','/home/reader','Desk notes',1,5,6,NULL,NULL,NULL,NULL,NULL)");
-  db.run("INSERT INTO messages(session,entry,parent,timestamp,role,body,original_bytes,preservation) VALUES('s-old','m1',NULL,3,'user','How high should the desk be?',28,'verbatim')");
-  db.run("INSERT INTO messages(session,entry,parent,timestamp,role,body,original_bytes,preservation) VALUES('s-old','m2','m1',4,'assistant','Set it to elbow height, about 105 cm.',37,'verbatim')");
-  db.run("INSERT INTO session_tags VALUES('s-old','ergonomics')");
-  db.run("INSERT INTO facts VALUES(7,'s-old','recommendation','Desk height','Set the desk to elbow height.',NULL,'proposed')");
-  db.run("INSERT INTO fact_sources VALUES(7,2)");
-  db.run("INSERT INTO catalog(rowid,body) VALUES(1,'Standing desk height')");
-  if (broken) db.run("INSERT INTO fact_sources VALUES(7,99)");
-  db.close();
-}
-
-test("a query on a first-format archive upgrades it once, keeps a private backup and preserves identities", () => {
+test("older extraction is searchable but only eligible for explicit rebuild", async () => {
   const file = join(dir, "archive.sqlite");
-  versionOneArchive(file);
-  const store = new Store(file, true);
-  try {
-    expect(store.fact("7")).toMatchObject({ slug: "desk-height", session_slug: "standing-desk", timestamp: 4, sources: ["m2"] });
-    expect(store.resolve("desk-notes")).toBe("s-raw" as SessionId);
-    expect(store.facts(concepts(["elbow"]), { limit: 5 }).map(f => String(f.id))).toEqual(["7"]);
-    expect(store.searchSessions(concepts(["ergonomics"]), { limit: 5 })).toMatchObject([{ id: "s-old" }]);
-    expect(store.searchMessages(concepts(["105"]), { limit: 5 })).toMatchObject([{ entry: "m2" }]);
-    expect(store.show("s-old" as SessionId, false).extraction_status).toBe("complete");
-    expect(store.show("s-raw" as SessionId, false).extraction_status).toBe("none");
-    expect(store.verify).toBeDefined();
-  } finally { store.close(); }
-  const backup = `${file}.v1.bak`;
-  expect(existsSync(backup)).toBe(true);
-  expect(statSync(backup).mode & 0o077).toBe(0);
-  const db = new Database(file, { readonly: true });
-  expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: SCHEMA_VERSION });
+  const initial = new Store(file);
+  const one = session("s-1", "Reading lamp");
+  initial.save(one, await saved(), knowledge(fact("Use a floor lamp.", ["m2"])));
+  initial.close();
+  const db = new Database(file);
+  db.run("UPDATE sessions SET extraction_version=?", [promptVersion - 1]);
   db.close();
-  // Repeat opens are no-ops, and new facts continue after the highest old number.
-  const again = new Store(file);
+  const store = new Store(file);
   try {
-    expect(again.verify()).toMatchObject({ sessions: 2, facts: 1, messages: 2 });
-    again.save({ id: SessionId.parse("s-raw"), project: "/home/reader", title: "Desk notes", created: 1, modified: 7, file: "x",
-      messages: [] }, [], { summary: "s", tags: [], facts: [], models: [model] });
-  } finally { again.close(); }
+    expect(store.current(one, true)).toBe(true);
+    expect(store.current({ ...one, modified: 4000 }, true)).toBe(false);
+    expect(store.sourceStatus(one)).toBe("older extraction");
+    expect(store.show(one.id, true).extraction_status).toBe("outdated");
+    expect(store.stats().extracted).toBe(0);
+    for (const by of ["month", "project"] as const) {
+      const coverage = store.coverage(by);
+      expect(coverage.extraction).toMatchObject({ complete: 0, outdated: 1 });
+      expect(coverage.groups?.[0].extracted).toBe(0);
+    }
+    expect(store.rebuildTargets({ outdated: true })).toMatchObject([{ id: one.id, status: "outdated" }]);
+    expect(store.fact("1").content).toBe("Use a floor lamp.");
+    store.markFailed(one.id, "synthetic failure");
+    expect(store.current(one, true)).toBe(true);
+    expect(store.rebuildTargets({ outdated: true })).toEqual([]);
+    expect(store.rebuildTargets({ failed: true })).toMatchObject([{ id: one.id }]);
+  } finally { store.close(); }
 });
 
-test("a failed upgrade leaves the archive in its earlier format", () => {
+test.each([1, 2])("an unsupported old archive (%i) is never upgraded on open", version => {
   const file = join(dir, "archive.sqlite");
-  versionOneArchive(file, true);
-  expect(() => new Store(file, true)).toThrow("broken references");
-  const db = new Database(file, { readonly: true });
-  expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 1 });
-  expect(db.query("SELECT count(*) n FROM facts").get()).toEqual({ n: 1 });
-  expect(db.query("SELECT count(*) n FROM catalog").get()).toEqual({ n: 1 });
+  const db = new Database(file);
+  db.exec(`PRAGMA user_version=${version}; CREATE TABLE sentinel(value TEXT); INSERT INTO sentinel VALUES('preserved');`);
   db.close();
+  const bytes = readFileSync(file);
+  for (const readonly of [true, false]) {
+    expect(() => new Store(file, readonly)).toThrow("Unsupported archive format");
+    expect(readFileSync(file).equals(bytes)).toBe(true);
+  }
 });
 
 test("an archive from a newer version is refused without changes", () => {

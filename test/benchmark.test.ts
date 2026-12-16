@@ -1,4 +1,3 @@
-import { Database } from "bun:sqlite";
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -6,7 +5,6 @@ import { join } from "node:path";
 import type { AskDeps, Classification, JudgeEvaluator } from "../src/ask";
 import { BenchmarkArchive, checkReferences, loadBenchmark, runBenchmark } from "../src/benchmark";
 import { ModelId } from "../src/domain";
-import { migrateTo } from "../src/schema";
 
 const publicFile = join(import.meta.dir, "../benchmarks/public.toml");
 const model = ModelId.parse("example/small");
@@ -40,23 +38,6 @@ test("unresolved references and bad files are reported, not ignored", async () =
   try { expect(checkReferences(bench, archive.store)).toEqual([expect.stringContaining("direct-desk-choice: fact standing-desk/no-such-fact")]); } finally { archive.close(); }
   writeFileSync(file, 'name = "x"\n[[cases]]\nid = "a"\nquestion = "q"\nanswerable = false\nrelevant = ["1"]');
   await expect(loadBenchmark(file)).rejects.toThrow("unanswerable case lists none");
-});
-
-test("a named archive is read through a temporary upgraded copy and never changed", async () => {
-  const archiveFile = join(dir, "old.sqlite");
-  const db = new Database(archiveFile, { strict: true });
-  migrateTo(db, 1);
-  db.run("INSERT INTO sessions VALUES('s1','/p','Kettle',1,5,6,NULL,NULL,'s',1,'[]')");
-  db.run("INSERT INTO messages(session,entry,timestamp,role,body,original_bytes,preservation) VALUES('s1','m1',3,'assistant','Buy the steel kettle.',21,'verbatim')");
-  db.run("INSERT INTO facts VALUES(5,'s1','recommendation','Kettle','Buy the steel kettle.',NULL,'proposed')");
-  db.run("INSERT INTO fact_sources VALUES(5,1)");
-  db.close();
-  const before = readFileSync(archiveFile);
-  const file = join(dir, "personal.toml");
-  writeFileSync(file, `name = "named"\narchive = "old.sqlite"\n[[cases]]\nid = "kettle"\nquestion = "Which kettle?"\nrelevant = ["5"]\nsources = ["m1@s1"]\n`);
-  const report = await runBenchmark(await loadBenchmark(file), file, { cache: false, deps: noModels });
-  expect(report.cases[0]).toMatchObject({ recallAt10: 1, reciprocalRank: 1, evidence: true });
-  expect(readFileSync(archiveFile).equals(before)).toBe(true);
 });
 
 test("model engines run cold then warm on a temporary cache and count false positives and unanswerable cases", async () => {

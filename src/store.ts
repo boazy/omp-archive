@@ -89,6 +89,53 @@ export interface RelatedFacts {
   relations: FactRelation[];
 }
 
+export interface ContextOptions {
+  include: "messages" | "facts" | "all";
+  before: number;
+  after: number;
+}
+
+/** One anchor message with its ancestors and each continuation after it, as entry IDs. */
+export interface ContextThread {
+  anchor: EntryId;
+  before: EntryId[];
+  branches: EntryId[][];
+  omitted_branches: number;
+}
+
+export interface ContextView {
+  anchor: string;
+  session: { id: SessionId; slug: SessionSlug; title: string; project: string };
+  anchors: EntryId[];
+  threads: ContextThread[];
+  /** Every message in the threads once, in archive order. */
+  messages?: (ArchivedMessage & { anchor: boolean })[];
+  /** Facts citing those messages (`nearby`), plus the anchor fact and directly related facts. */
+  facts?: (FactRecord & { retired: number | null; anchor: boolean; cites_anchor: boolean; nearby: boolean })[];
+  relations?: { from: FactId; type: RelationType; to: FactId }[];
+  omitted: { branches: number; facts: number };
+}
+
+export interface CoverageGroup {
+  key: string;
+  sessions: number;
+  messages: number;
+  facts: number;
+  extracted: number;
+  earliest: number;
+  latest: number;
+}
+
+export interface Coverage {
+  earliest: number | null;
+  latest: number | null;
+  sessions: number;
+  messages: number;
+  facts: number;
+  extraction: Record<ExtractionStatus, number>;
+  groups?: CoverageGroup[];
+}
+
 export interface FactDetail extends FactRecord {
   /** When this fact stopped being current, or null. A retired ID never points to another claim. */
   retired: number | null;
@@ -112,7 +159,11 @@ export interface ArchivedMessage {
   text: string;
 }
 
-export type ExtractionStatus = "none" | "complete" | "outdated" | "failed";
+const extractionStatuses = ["complete", "outdated", "failed", "none"] as const;
+export type ExtractionStatus = (typeof extractionStatuses)[number];
+/** Continuations shown per anchor and facts per context, so a busy fork cannot flood the output. */
+const BRANCH_LIMIT = 8;
+const FACT_LIMIT = 40;
 
 export interface SessionView {
   id: SessionId;
@@ -502,6 +553,121 @@ export class Store {
       fact,
       relations: rows.map(({ direction, type, retired, ...row }) => ({ direction, type, fact: { ...toFact(row), retired } })),
     };
+  }
+
+  /**
+   * Messages around an anchor and the facts they support. Distance counts messages on one branch:
+   * `before` ancestors, then up to `after` messages along every continuation, each listed separately.
+   */
+  context(anchor: string, options: ContextOptions): ContextView {
+    const db = this.db;
+    let session: SessionId;
+    let anchors: EntryId[];
+    let anchorFacts: number[] = [];
+    if (anchor.startsWith("fact:")) {
+      const fact = this.fact(anchor.slice(5));
+      session = fact.session;
+      anchors = fact.sources;
+      anchorFacts = [fact.id.value];
+    } else if (anchor.startsWith("message:")) {
+      const ref = anchor.slice(8);
+      const at = ref.lastIndexOf("@");
+      if (at < 1) throw new Error("Use message:ENTRY@SESSION, such as message:0a1b2c3d@desk-lamp.");
+      session = this.resolve(ref.slice(at + 1));
+      anchors = [this.message(session, EntryId.parse(ref.slice(0, at))).entry];
+    } else {
+      throw new Error("Start the anchor with fact: or message:, such as fact:4f4 or message:0a1b2c3d@desk-lamp.");
+    }
+    const tree = db.query<{ id: number; entry: EntryId; parent: EntryId | null }, [string]>(
+      "SELECT id,entry,parent FROM messages WHERE session=? ORDER BY id").all(session);
+    const parents = new Map(tree.map(m => [m.entry, m.parent]));
+    const children = Map.groupBy(tree.filter(m => m.parent !== null), m => m.parent!);
+    const omitted = { branches: 0, facts: 0 };
+    const threads: ContextThread[] = anchors.map(start => {
+      const before: EntryId[] = [];
+      for (let parent = parents.get(start) ?? null; parent && before.length < options.before; parent = parents.get(parent) ?? null) {
+        before.unshift(parent);
+      }
+      const branches: EntryId[][] = [];
+      let dropped = 0;
+      const walk = (entry: EntryId, path: EntryId[]) => {
+        const next = [...path, entry];
+        const kids = children.get(entry) ?? [];
+        if (next.length >= options.after || !kids.length) {
+          if (branches.length < BRANCH_LIMIT) branches.push(next);
+          else dropped++;
+          return;
+        }
+        for (const kid of kids) walk(kid.entry, next);
+      };
+      if (options.after > 0) for (const kid of children.get(start) ?? []) walk(kid.entry, []);
+      omitted.branches += dropped;
+      return { anchor: start, before, branches, omitted_branches: dropped };
+    });
+    const included = new Set(threads.flatMap(t => [...t.before, t.anchor, ...t.branches.flat()]));
+    const keys = JSON.stringify(tree.filter(m => included.has(m.entry)).map(m => m.id));
+    const info = db.query<ContextView["session"], [string]>("SELECT id,slug,title,project FROM sessions WHERE id=?").get(session)!;
+    const view: ContextView = { anchor, session: info, anchors, threads, omitted };
+    const anchorSet = new Set<string>(anchors);
+    if (options.include !== "facts") {
+      view.messages = db.query<MessageRow, [string, string]>(`SELECT ${messageColumns("m.body")}
+        WHERE m.session=? AND m.id IN (SELECT value FROM json_each(?)) ORDER BY m.id`).all(session, keys)
+        .map(row => ({ ...toMessage(row), anchor: anchorSet.has(row.entry) }));
+    }
+    if (options.include === "messages") return view;
+
+    type Row = FactRow & { key: number; retired: number | null };
+    const select = `SELECT ${factColumns("f.id key,f.retired,")}`;
+    const citing = db.query<Row, [string, number]>(`${select} WHERE f.retired IS NULL AND f.id IN
+      (SELECT fs.fact FROM fact_sources fs WHERE fs.message IN (SELECT value FROM json_each(?))) ORDER BY f.timestamp, f.public LIMIT ?`)
+      .all(keys, FACT_LIMIT + 1);
+    if (citing.length > FACT_LIMIT) {
+      citing.pop();
+      omitted.facts = db.query<{ n: number }, [string]>(`SELECT count(DISTINCT fs.fact) n FROM fact_sources fs JOIN facts f ON f.id=fs.fact
+        WHERE f.retired IS NULL AND fs.message IN (SELECT value FROM json_each(?))`).get(keys)!.n - FACT_LIMIT;
+    }
+    // Relations of the anchor fact, or of the facts that cite an anchor message.
+    const centers = anchorFacts.length ? anchorFacts
+      : citing.filter(f => f.sources && (JSON.parse(f.sources) as string[]).some(e => anchorSet.has(e))).map(f => f.public);
+    const edges = db.query<{ source: number; type: RelationType; target: number }, [string]>(`SELECT a.public source,r.type,b.public target
+      FROM fact_relations r JOIN facts a ON a.id=r.source JOIN facts b ON b.id=r.target
+      WHERE a.public IN (SELECT value FROM json_each(?1)) OR b.public IN (SELECT value FROM json_each(?1))
+      ORDER BY a.public,r.type,b.public`).all(JSON.stringify(centers));
+    const listed = new Set(citing.map(f => f.public));
+    const extra = [...new Set([...anchorFacts, ...edges.flatMap(e => [e.source, e.target])])].filter(n => !listed.has(n));
+    const others = extra.length ? db.query<Row, [string]>(`${select} WHERE f.public IN (SELECT value FROM json_each(?)) ORDER BY f.public`)
+      .all(JSON.stringify(extra)) : [];
+    view.facts = [...citing, ...others].map(({ key: _, retired, ...row }) => {
+      const fact = toFact(row);
+      return { ...fact, retired, anchor: anchorFacts.includes(fact.id.value), cites_anchor: fact.sources.some(e => anchorSet.has(e)),
+        nearby: listed.has(fact.id.value) };
+    });
+    view.relations = edges.map(e => ({ from: FactId.of(e.source), type: e.type, to: FactId.of(e.target) }));
+    return view;
+  }
+
+  /** What the archive holds, so that an empty search can be told apart from missing data. */
+  coverage(by?: "month" | "project"): Coverage {
+    const db = this.db;
+    const totals = db.query<Omit<Coverage, "extraction" | "groups">, []>(`SELECT
+      (SELECT min(timestamp) FROM messages) earliest, (SELECT max(timestamp) FROM messages) latest,
+      (SELECT count(*) FROM sessions) sessions, (SELECT count(*) FROM messages) messages,
+      (SELECT count(*) FROM facts WHERE retired IS NULL) facts`).get()!;
+    const extraction = Object.fromEntries(extractionStatuses.map(status => [status, 0])) as Record<ExtractionStatus, number>;
+    for (const row of db.query<{ status: ExtractionStatus; n: number }, []>(
+      "SELECT extraction_status status,count(*) n FROM sessions GROUP BY 1").all()) extraction[row.status] = row.n;
+    const coverage: Coverage = { ...totals, extraction };
+    if (!by) return coverage;
+    const key = by === "month" ? "strftime('%Y-%m',m.timestamp/1000,'unixepoch','localtime')" : "s.project";
+    const factKey = by === "month" ? "strftime('%Y-%m',f.timestamp/1000,'unixepoch','localtime')" : "s.project";
+    const groups = db.query<Omit<CoverageGroup, "facts">, []>(`SELECT ${key} key,count(DISTINCT m.session) sessions,count(*) messages,
+        min(m.timestamp) earliest,max(m.timestamp) latest,
+        count(DISTINCT CASE WHEN s.extraction_status='complete' THEN m.session END) extracted
+      FROM messages m JOIN sessions s ON s.id=m.session GROUP BY 1 ORDER BY 1`).all();
+    const facts = new Map(db.query<{ key: string; n: number }, []>(`SELECT ${factKey} key,count(*) n FROM facts f
+      JOIN sessions s ON s.id=f.session WHERE f.retired IS NULL GROUP BY 1`).all().map(r => [r.key, r.n]));
+    coverage.groups = groups.map(g => ({ ...g, facts: facts.get(g.key) ?? 0 }));
+    return coverage;
   }
 
   /** One archived message with its full text. */

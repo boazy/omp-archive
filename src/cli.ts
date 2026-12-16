@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { type Command, InvalidArgumentError, Option, type OptionValues } from "@commander-js/extra-typings";
-import { editSettings, loadSettings, paths } from "./config";
+import { contextIncludes, editSettings, loadSettings, paths } from "./config";
 import { dateRange, parseDay } from "./dates";
 import { renderQuery, type QueryCommand, type QueryResults } from "./display";
 import { factKinds, factStatuses } from "./extract";
@@ -115,6 +115,26 @@ function scope<T extends { since?: number; until?: number; any?: boolean }>(opti
 
 program.commandsGroup("Search the archive:");
 
+const distance = (value: string) => {
+  if (!/^\d+$/.test(value) || Number(value) > 100) throw new InvalidArgumentError("Choose a whole number from 0 to 100.");
+  return Number(value);
+};
+
+outputOptions(program.command("context")
+  .summary("Read the messages and facts around a fact or message")
+  .description(`Show the messages before and after an anchor on its branch, every continuation separately, the facts those messages support and facts directly related to the anchor. Distances count messages, even when only facts are shown. Defaults come from [search.context] in the configuration.`)
+  .argument("<anchor>", "fact:ID, fact:SESSION/FACT-SLUG or message:ENTRY@SESSION", nonempty)
+  .addOption(new Option("-i, --include <what>", "Show messages, facts or all").choices(contextIncludes))
+  .option("-b, --before <count>", "Messages before each anchor message", distance)
+  .option("-a, --after <count>", "Messages after each anchor message, along every continuation", distance))
+  .addHelpText("after", examples("context fact:4f4", "context fact:desk-lamp/bulb-choice -i facts", "context message:0a1b2c3d@desk-lamp -b 5 -a 2"))
+  .action(async (anchor, options) => {
+    const defaults = (await loadSettings()).search.context;
+    query("context", options, store => store.context(anchor, {
+      include: options.include ?? defaults.include, before: options.before ?? defaults.before, after: options.after ?? defaults.after,
+    }));
+  });
+
 const session = group(program, "session", "List, search and read archived sessions",
   "Work with archived conversations. These commands read only the local archive, never OMP's live sessions.",
   "session list -l 5", "session search migration", "session show 019c62");
@@ -224,7 +244,7 @@ outputOptions(fact.command("show")
 
 outputOptions(fact.command("related")
   .summary("Show facts explicitly linked to a fact")
-  .description(`Show facts that this fact accepts, rejects, is based on, implements, supersedes, contradicts or supports, and facts that point to it.`)
+  .description(`Show facts that this fact accepts, rejects, is based on, implements, supersedes, contradicts or supports, and facts that point to it. '${NAME} context' adds the nearby messages and facts.`)
   .argument("<fact>", "Short fact ID, such as 4f4, or session-slug/fact-slug", nonempty))
   .addHelpText("after", examples("fact related 4f4", "fact related desk-lamp/bulb-choice -j"))
   .action((ref, options) => query("related", options, store => store.related(ref)));
@@ -290,7 +310,17 @@ maintenanceRun(program.command("maintain"), `Shortcut for '${NAME} maintenance r
 program.commandsGroup("Manage:");
 
 const db = group(program, "db", "Check the archive database",
-  "Inspect the local archive database without changing it.", "db stats", "db verify");
+  "Inspect the local archive database without changing it.", "db stats", "db coverage --by month", "db verify");
+
+outputOptions(db.command("coverage")
+  .summary("Show which periods and sessions the archive holds")
+  .description("Show the earliest and latest archived messages, counts, and how many sessions have current facts. A period with archived messages may still miss sessions that were never imported, so an empty search is not proof that something never happened.")
+  .addOption(new Option("--by <group>", "Also break the counts down by month or project").choices(["month", "project"] as const)))
+  .addHelpText("after", examples("db coverage", "db coverage --by month", "db coverage --by project -j"))
+  .action(async options => {
+    const { archiveAfterDays } = await loadSettings();
+    query("coverage", options, store => ({ ...store.coverage(options.by), archiveAfterDays }));
+  });
 for (const view of ["stats", "verify"] as const) {
   outputOptions(db.command(view)
     .summary(view === "stats" ? "Count sessions, messages, tags and facts" : "Check the archive for database errors")

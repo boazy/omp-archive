@@ -6,6 +6,8 @@ import { Selector } from "./domain";
 import { errorMessage } from "./errors";
 
 const days = z.int().min(0).max(36500);
+const distance = z.int().min(0).max(100);
+export const contextIncludes = ["messages", "facts", "all"] as const;
 export const Settings = z.strictObject({
   maxMessageBytes: z.int().min(128).default(32 * 1024),
   archiveAfterDays: days.default(21),
@@ -15,6 +17,13 @@ export const Settings = z.strictObject({
     model: Selector.default(Selector.parse("@smol")),
     fallbacks: z.array(Selector).default([]),
     chunkBytes: z.int().min(1024).default(64 * 1024),
+  }).prefault({}),
+  search: z.strictObject({
+    context: z.strictObject({
+      include: z.enum(contextIncludes).default("all"),
+      before: distance.default(3),
+      after: distance.default(4),
+    }).prefault({}),
   }).prefault({}),
 }).refine(s => s.extraction.chunkBytes > s.maxMessageBytes, {
   error: "extraction.chunkBytes must exceed maxMessageBytes",
@@ -44,6 +53,11 @@ const template = `# omp-archive settings. Remove the leading # to change a value
 # enabled = true
 # model = "@smol"
 # fallbacks = []
+
+# [search.context]
+# include = "all"
+# before = 3
+# after = 4
 `;
 
 /** Opens the configuration in $VISUAL or $EDITOR, creating a commented template first. */

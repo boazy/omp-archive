@@ -1,6 +1,7 @@
 import type { Settings } from "./config";
 import type { EntryId, SessionId } from "./domain";
-import type { ArchivedMessage, FactDetail, FactRecord, RelatedFacts, SearchHit, SessionListing, SessionView, Stats } from "./store";
+import type { ArchivedMessage, ContextView, Coverage, FactDetail, FactRecord, RelatedFacts, SearchHit, SessionListing, SessionView,
+  Stats } from "./store";
 
 // Human-readable terminal output for query commands. Plain text only: spaces, line breaks and a few
 // box-drawing characters, so it stays readable without color.
@@ -21,6 +22,8 @@ export interface QueryResults {
   facts: FactRecord[];
   fact: FactDetail;
   related: RelatedFacts;
+  context: ContextView;
+  coverage: Coverage & { archiveAfterDays: number };
   tree: SessionView;
   show: SessionView;
   message: ArchivedMessage & { session: SessionId };
@@ -37,6 +40,8 @@ const renderers: { [C in QueryCommand]: (result: QueryResults[C], width: number)
   facts: renderFacts,
   fact: renderFact,
   related: renderRelated,
+  context: renderContext,
+  coverage: renderCoverage,
   tree: renderTree,
   show: renderShow,
   message: renderMessage,
@@ -220,8 +225,7 @@ function renderHits(hits: SearchHit[], width: number) {
 
 function renderFacts(facts: FactRecord[], width: number) {
   if (!facts.length) {
-    return ["No matching facts found.", ...wrap(`Try fewer words, or remove the --tag, --project and --session filters.
-Sessions archived with --no-extract have no facts.`, width)];
+    return ["No matching facts found.", ...wrap(`Try fewer words or more alternatives, or remove filters. Sessions archived with --no-extract have no facts; ompa message search still finds their text. ompa db coverage shows which periods the archive holds.`, width)];
   }
   const lines = [plural(facts.length, "fact")];
   for (const f of facts) lines.push("", ...factBlock(f, width));
@@ -260,9 +264,79 @@ function relationLine(anchor: FactRecord, r: RelatedFacts["relations"][number]) 
 
 function renderRelated({ fact, relations }: RelatedFacts, width: number) {
   const lines = factBlock(fact, width);
-  if (!relations.length) return [...lines, "", ...wrap(`No explicit relations. Read the sources for nearby evidence.`, width)];
+  if (!relations.length) return [...lines, "", ...wrap(`No explicit relations. Try ompa context fact:${fact.id} for nearby evidence.`, width)];
   lines.push("", plural(relations.length, "relation"));
   for (const r of relations) lines.push("", relationLine(fact, r), ...factBlock(r.fact, width).slice(1).map(line => `  ${line}`));
+  return lines;
+}
+
+// context and coverage
+
+function renderContext(view: ContextView, width: number) {
+  const s = view.session;
+  const lines = [...wrap(`Context for ${inline(view.anchor)}`, width), ...paragraph(s.title, width, "  "),
+    `  ${inline(s.slug)}  ${inline(s.id)}`];
+  const messages = new Map(view.messages?.map(m => [m.entry, m]));
+  const show = (entry: EntryId, previous: EntryId | null) => {
+    const m = messages.get(entry);
+    if (!m) return [`── ${inline(entry)}${view.anchors.includes(entry) ? "  (anchor)" : ""}`];
+    const block = messageBlock(m, previous, width);
+    if (m.anchor) block[0] = block[0].replace(/^── /, "▶▶ ");
+    return block;
+  };
+  if (!view.threads.length) lines.push("", ...wrap("The anchor has no archived source messages left.", width));
+  for (const thread of view.threads) {
+    lines.push("", `Around ${inline(thread.anchor)}`);
+    let previous: EntryId | null = null;
+    for (const entry of [...thread.before, thread.anchor]) { lines.push("", ...show(entry, previous)); previous = entry; }
+    thread.branches.forEach((branch, index) => {
+      if (thread.branches.length > 1) lines.push("", `Continuation ${index + 1} of ${thread.branches.length + thread.omitted_branches}`);
+      let parent: EntryId | null = thread.anchor;
+      for (const entry of branch) { lines.push("", ...show(entry, parent)); parent = entry; }
+    });
+    if (thread.omitted_branches) lines.push("", `${plural(thread.omitted_branches, "more continuation")} not shown.`);
+  }
+  if (view.facts) {
+    lines.push("", view.facts.length ? plural(view.facts.length, "fact") : "No facts cite these messages.");
+    for (const f of view.facts) {
+      const marks = [f.anchor && "anchor", f.cites_anchor && !f.anchor && "cites the anchor", !f.nearby && !f.anchor && "related",
+        f.retired !== null && "retired"].filter(Boolean).join(", ");
+      const block = factBlock(f, width);
+      if (marks) block[0] += `  (${marks})`;
+      lines.push("", ...block);
+    }
+    if (view.omitted.facts) lines.push("", `${plural(view.omitted.facts, "more fact")} not shown. Narrow the context with -b and -a.`);
+  }
+  if (view.relations?.length) {
+    lines.push("", "Relations", ...view.relations.map(r => `  ${r.from} ${r.type.replace("_", " ")} ${r.to}`));
+  }
+  return lines;
+}
+
+function renderCoverage(c: QueryResults["coverage"], width: number) {
+  if (!c.sessions) return ["The archive is empty.", ...wrap("Run ompa source scan to list eligible sessions, then ompa source import.", width)];
+  const day = (ms: number | null) => ms === null ? "none" : date(ms).slice(0, 10);
+  const e = c.extraction;
+  const lines = fields([
+    ["Earliest message", day(c.earliest)],
+    ["Latest message", day(c.latest)],
+    ["Sessions", count(c.sessions)],
+    ["Messages", count(c.messages)],
+    ["Facts", count(c.facts)],
+    ["Current facts", `${count(e.complete)} of ${plural(c.sessions, "session")}`],
+    ["Outdated facts", e.outdated ? plural(e.outdated, "session") : null],
+    ["Failed extraction", e.failed ? plural(e.failed, "session") : null],
+    ["No extraction", e.none ? plural(e.none, "session") : null],
+    ["Archive threshold", `sessions idle for ${plural(c.archiveAfterDays, "day")}`],
+  ]);
+  if (c.groups) {
+    const header = ["", "Sessions", "Messages", "Facts", "Extracted"];
+    const rows = c.groups.map(g => [inline(g.key), count(g.sessions), count(g.messages), count(g.facts), count(g.extracted)]);
+    const widths = header.map((h, i) => Math.max(Bun.stringWidth(h), ...rows.map(r => Bun.stringWidth(r[i]))));
+    const line = (cells: string[]) => cells.map((cell, i) => i ? cell.padStart(widths[i]) : cell.padEnd(widths[0])).join("  ").trimEnd();
+    lines.push("", line(header), ...rows.map(line));
+  }
+  lines.push("", ...wrap(`Sessions changed in the last ${plural(c.archiveAfterDays, "day")} and sessions never imported are not in the archive, even inside the dates above. Sessions without current facts can still be found with ompa message search.`, width));
   return lines;
 }
 

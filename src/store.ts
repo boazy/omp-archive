@@ -1,8 +1,8 @@
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
-import { EntryId, SessionId, type Conversation, type Message, type SessionInfo } from "./domain";
-import { promptVersion, type Knowledge } from "./extract";
+import { EntryId, SessionId, type Conversation, type Message, type ModelId, type SessionInfo } from "./domain";
+import { promptVersion, type Fact, type Knowledge } from "./extract";
 import type { SavedMessage } from "./preserve";
 
 // These ordinal values are part of the file format. Append new levels, never reorder them.
@@ -57,6 +57,75 @@ export interface Filters {
   tag?: string;
   limit: number;
 }
+
+export interface Stats {
+  sessions: number;
+  extracted: number;
+  messages: number;
+  facts: number;
+  tags: number;
+}
+
+// Search without words lists recent sessions.
+export interface SessionListing {
+  id: SessionId;
+  title: string;
+  project: string;
+  modified: number;
+  summary: string | null;
+}
+
+// A hit without an entry matched the session's title, project, summary, tags or facts.
+export interface SearchHit {
+  id: SessionId;
+  project: string;
+  title: string;
+  entry: EntryId | null;
+  role: Message["role"] | null;
+  snippet: string;
+  score: number;
+}
+
+export interface FactRecord extends Omit<Fact, "reason" | "sources"> {
+  session: SessionId;
+  reason: string | null;
+  timestamp: number;
+  sources: EntryId[];
+}
+
+export interface ArchivedMessage {
+  entry: EntryId;
+  parent: EntryId | null;
+  timestamp: number;
+  role: Message["role"];
+  advisor: string | null;
+  severity: NonNullable<Message["severity"]> | null;
+  label: string | null;
+  model: ModelId | null;
+  effort: (typeof efforts)[number] | null;
+  preservation: SavedMessage["preservation"];
+  original_bytes: number;
+  shortened_by: ModelId | null;
+  text: string;
+}
+
+export interface SessionView {
+  id: SessionId;
+  title: string;
+  project: string;
+  created: number;
+  modified: number;
+  archived: number;
+  lineage: string | null;
+  leaf: EntryId | null;
+  summary: string | null;
+  prompt_version: number | null;
+  extraction_models: ModelId[];
+  tags: string[];
+  messages: ArchivedMessage[];
+}
+
+type Params = (string | number | null)[];
 
 const filterSql = `(?1 IS NULL OR s.project=?1) AND
   (?2 IS NULL OR EXISTS(SELECT 1 FROM session_tags WHERE session=s.id AND tag=?2))`;
@@ -123,9 +192,9 @@ export class Store {
   }
 
   stats() {
-    return this.db.query(`SELECT count(*) sessions, count(summary) extracted,
+    return this.db.query<Stats, []>(`SELECT count(*) sessions, count(summary) extracted,
       (SELECT count(*) FROM messages) messages, (SELECT count(*) FROM facts) facts,
-      (SELECT count(DISTINCT tag) FROM session_tags) tags FROM sessions`).get();
+      (SELECT count(DISTINCT tag) FROM session_tags) tags FROM sessions`).get()!;
   }
 
   verify() {
@@ -144,12 +213,12 @@ export class Store {
     return SessionId.parse(rows[0][0]);
   }
 
-  search(term: string, filters: Filters) {
+  search(term: string, filters: Filters): SessionListing[] | SearchHit[] {
     const params = [filters.project ?? null, filters.tag?.toLowerCase() ?? null, filters.limit];
-    if (!term.trim()) return this.db.query(`SELECT s.id,s.title,s.project,s.modified,s.summary FROM sessions s
-      WHERE ${filterSql} ORDER BY s.modified DESC LIMIT ?3`).all(...params);
+    if (!term.trim()) return this.db.query<SessionListing, Params>(`SELECT s.id,s.title,s.project,s.modified,s.summary
+      FROM sessions s WHERE ${filterSql} ORDER BY s.modified DESC LIMIT ?3`).all(...params);
     const match = term.trim().split(/\s+/).map(word => `"${word.replaceAll('"', '""')}"`).join(" AND ");
-    return this.db.query(`SELECT s.id,s.project,s.title,m.entry,m.role,
+    return this.db.query<SearchHit, Params>(`SELECT s.id,s.project,s.title,m.entry,m.role,
       snippet(message_index,0,'[',']','…',28) snippet, message_index.rank score
       FROM message_index JOIN messages m ON m.id=message_index.rowid JOIN sessions s ON s.id=m.session
       WHERE ${filterSql} AND message_index MATCH ?4
@@ -159,23 +228,26 @@ export class Store {
   }
 
   facts(subject: string, filters: Filters, session?: SessionId) {
-    return this.db.query<{ sources: string }, (string | number | null)[]>(`SELECT s.id session,f.kind,f.subject,f.content,f.reason,f.status,
+    return this.db.query<Omit<FactRecord, "sources"> & { sources: string }, Params>(`SELECT s.id session,f.kind,f.subject,f.content,f.reason,f.status,
         max(m.timestamp) timestamp,json_group_array(m.entry) sources
       FROM facts f JOIN sessions s ON s.id=f.session JOIN fact_sources fs ON fs.fact=f.id JOIN messages m ON m.id=fs.message
       WHERE ${filterSql} AND instr(lower(f.subject),lower(?4))>0 AND (?5 IS NULL OR s.id=?5)
       GROUP BY f.id ORDER BY timestamp DESC LIMIT ?3`)
       .all(filters.project ?? null, filters.tag?.toLowerCase() ?? null, filters.limit, subject, session ?? null)
-      .map(row => ({ ...row, sources: JSON.parse(row.sources) }));
+      .map((row): FactRecord => ({ ...row, sources: JSON.parse(row.sources) }));
   }
 
-  show(session: SessionId, tree: boolean, leaf?: EntryId) {
-    const info = this.db.query(`SELECT id,title,project,created,modified,archived,lineage,leaf,summary,
-      prompt_version,extraction_models FROM sessions WHERE id=?`).get(session) as {extraction_models: string | null};
-    const rows = this.db.query(`SELECT m.entry,m.parent,m.timestamp,m.role,m.advisor,m.severity,m.label,
+  show(session: SessionId, tree: boolean, leaf?: EntryId): SessionView {
+    type Info = Omit<SessionView, "extraction_models" | "tags" | "messages"> & { extraction_models: string | null };
+    type Row = Omit<ArchivedMessage, "effort"> & { effort: number | null };
+    // resolve() returned this ID, so the session row exists.
+    const info = this.db.query<Info, [string]>(`SELECT id,title,project,created,modified,archived,lineage,leaf,summary,
+      prompt_version,extraction_models FROM sessions WHERE id=?`).get(session)!;
+    const rows = this.db.query<Row, [string]>(`SELECT m.entry,m.parent,m.timestamp,m.role,m.advisor,m.severity,m.label,
       models.name model, m.effort,m.preservation,m.original_bytes,shortener.name shortened_by,
       ${tree ? "substr(m.body,1,96)" : "m.body"} text
       FROM messages m LEFT JOIN models ON m.model_id=models.id LEFT JOIN models shortener ON m.shortened_by=shortener.id
-      WHERE m.session=? ORDER BY m.id`).all(session) as (Omit<Message,"id"|"effort"> & { entry: EntryId; effort: number | null })[];
+      WHERE m.session=? ORDER BY m.id`).all(session);
     let selected = rows;
     if (leaf) {
       const index = new Map(rows.map(m => [m.entry, m]));
@@ -190,7 +262,7 @@ export class Store {
       selected.reverse();
     }
     return { ...info, extraction_models: JSON.parse(info.extraction_models ?? "[]"),
-      tags: this.db.query("SELECT tag FROM session_tags WHERE session=?").values(session).flat(),
+      tags: this.db.query<{ tag: string }, [string]>("SELECT tag FROM session_tags WHERE session=?").all(session).map(r => r.tag),
       messages: selected.map(m => ({ ...m, effort: m.effort === null ? null : efforts[m.effort] })) };
   }
 }

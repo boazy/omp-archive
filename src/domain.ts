@@ -42,4 +42,8 @@ export interface ModelPlan {
   model: Selector;
   fallbacks: Selector[];
 }
-export type Complete = (system: string, input: string) => Promise<{text: string; model: ModelId}>;
+
+/** Only invalid model output should advance the chain. Never include reply text in the diagnostic. */
+export class InvalidReply extends Error {}
+export type Complete = <T>(system: string, input: string, decode: (text: string) => T) =>
+  Promise<{ value: T; model: ModelId }>;

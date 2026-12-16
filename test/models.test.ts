@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import type { Api, AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { ModelId, type ModelPlan, Selector } from "../src/domain";
+import { EntryId, type Message, ModelId, type ModelPlan, Selector } from "../src/domain";
+import { extract, type Fact } from "../src/extract";
 import {
 	type CompletionRequest,
 	createComplete,
@@ -160,8 +161,8 @@ describe("createComplete", () => {
 			plan("anthropic/claude-opus-4-8", "anthropic/claude-haiku-4-5", "google/gemini-3.5-flash", "ollama/qwen3"),
 			backend,
 		);
-		const result = await createComplete(candidates, backend)("sys", "in");
-		expect(result).toEqual({ text: "summary", model: ModelId.parse("ollama/qwen3") });
+		const result = await createComplete(candidates, backend)("sys", "in", String);
+		expect(result).toEqual({ value: "summary", model: ModelId.parse("ollama/qwen3") });
 		expect(backend.sent.map(s => s.model)).toEqual([
 			"anthropic/claude-opus-4-8",
 			"anthropic/claude-haiku-4-5",
@@ -173,7 +174,7 @@ describe("createComplete", () => {
 	test("sends only the caller's system and input, with recognizable credentials redacted", async () => {
 		const backend = fakeBackend({}, [haiku]);
 		const complete = createComplete(resolveCandidates(plan("anthropic/claude-haiku-4-5"), backend), backend);
-		await complete(`system ${token}`, `user pasted ${token} here`);
+		await complete(`system ${token}`, `user pasted ${token} here`, String);
 		const [{ request }] = backend.sent;
 		expect(Object.keys(request).sort()).toEqual(["input", "system", "thinkingLevel"]);
 		expect(request.system).not.toContain(token);
@@ -193,7 +194,7 @@ describe("createComplete", () => {
 			resolveCandidates(plan("anthropic/claude-haiku-4-5", "google/gemini-3.5-flash"), backend),
 			backend,
 		);
-		const error = await complete("s", "i").then(
+		const error = await complete("s", "i", String).then(
 			() => undefined,
 			e => e,
 		);
@@ -206,13 +207,48 @@ describe("createComplete", () => {
 		expect((error as Error).message).toContain("401 invalid");
 	});
 
+	const source: Message = { id: EntryId.parse("a1"), role: "assistant", text: "Use SQLite.", timestamp: 1, parent: null };
+	const valid = { summary: "Chose SQLite", tags: ["storage"], facts: [
+		{ kind: "decision", subject: "Database", content: "SQLite", sources: [source.id], status: "confirmed" } satisfies Fact,
+	] };
+	const chain = plan("anthropic/claude-haiku-4-5", "google/gemini-3.5-flash");
+
+	test.each([
+		"not JSON",
+		JSON.stringify({ ...valid, tags: "not an array" }),
+		JSON.stringify({ ...valid, facts: [{ ...valid.facts[0], sources: ["unknown"] }] }),
+	])("only a valid extraction wins the fallback chain: %s", async invalid => {
+		const backend = fakeBackend({}, [haiku, flash], {
+			send: async m => reply(m.id === haiku.id ? invalid : JSON.stringify(valid)),
+		});
+		const complete = createComplete(resolveCandidates(chain, backend), backend);
+		const result = await extract([source], 4096, complete);
+		expect(result.facts).toEqual(valid.facts);
+		expect(result.models).toEqual([ModelId.parse("google/gemini-3.5-flash")]);
+		expect(backend.sent).toHaveLength(2);
+	});
+
+	test("exhausted extraction errors identify the field without printing private reply content", async () => {
+		const backend = fakeBackend({}, [haiku, flash], {
+			send: async m => reply(m.id === haiku.id ? "private text" : JSON.stringify({
+				...valid, facts: [{ ...valid.facts[0], kind: "private text" }],
+			})),
+		});
+		const complete = createComplete(resolveCandidates(chain, backend), backend);
+		const failure = await extract([source], 4096, complete).catch(error => error);
+		expect(failure).toBeInstanceOf(ModelCompletionError);
+		expect(failure.message).toContain("Invalid extraction JSON");
+		expect(failure.message).toContain("facts.0.kind");
+		expect(failure.message).not.toContain("private text");
+	});
+
 	test("an aborted reply stops the chain", async () => {
 		const backend = fakeBackend({}, [haiku, flash], { send: async () => reply("", "aborted") });
 		const complete = createComplete(
 			resolveCandidates(plan("anthropic/claude-haiku-4-5", "google/gemini-3.5-flash"), backend),
 			backend,
 		);
-		await expect(complete("s", "i")).rejects.toThrow(/aborted/);
+		await expect(complete("s", "i", String)).rejects.toThrow(/aborted/);
 		expect(backend.sent).toHaveLength(1);
 	});
 });

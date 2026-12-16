@@ -1,0 +1,332 @@
+import type { Settings } from "./config";
+import type { EntryId } from "./domain";
+import type { ArchivedMessage, FactRecord, SearchHit, SessionListing, SessionView, Stats } from "./store";
+
+// Human-readable terminal output for query commands. Plain text only: spaces, line breaks and a few
+// box-drawing characters, so it stays readable without color.
+
+// The config command prints its resolved file locations with the loaded settings.
+export interface ConfigView {
+  config: string;
+  database: string;
+  settings: Settings;
+}
+
+export interface QueryResults {
+  config: ConfigView;
+  stats: Stats;
+  verify: Stats;
+  search: SessionListing[] | SearchHit[];
+  facts: FactRecord[];
+  tree: SessionView;
+  show: SessionView;
+}
+export type QueryCommand = keyof QueryResults;
+
+const minWidth = 24;
+const renderers: { [C in QueryCommand]: (result: QueryResults[C], width: number) => string[] } = {
+  config: renderConfig,
+  stats: renderStats,
+  verify: (stats, width) => ["Integrity check passed.", "", ...renderStats(stats, width)],
+  search: renderSearch,
+  facts: renderFacts,
+  tree: renderTree,
+  show: renderShow,
+};
+
+export function renderQuery<C extends QueryCommand>(command: C, result: QueryResults[C], width = 80): string {
+  const columns = Number.isFinite(width) && width > 0 ? Math.max(minWidth, Math.floor(width)) : 80;
+  return renderers[command](result, columns).join("\n");
+}
+
+// Text helpers. Archived text, titles and names are untrusted: they must not move the cursor, set the
+// window title, or reorder the line with bidirectional overrides.
+
+const segmenter = new Intl.Segmenter();
+const controls = /[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g;
+function clean(text: string, keepTabs = false) {
+  const safe = Bun.stripANSI(text).replace(/\r\n?|[\u2028\u2029]/g, "\n").replace(controls, "");
+  return keepTabs ? safe : safe.replaceAll("\t", "    ");
+}
+
+// One line, for identifiers and paths: keeps their spacing.
+const inline = (text: string) => clean(text).replaceAll("\n", " ");
+// One line, for prose excerpts: collapses all whitespace.
+const excerpt = (text: string) => clean(text).replace(/\s+/g, " ").trim();
+
+function truncate(text: string, width: number) {
+  if (Bun.stringWidth(text) <= width) return text;
+  let kept = "";
+  let used = 0;
+  for (const { segment } of segmenter.segment(text)) {
+    const size = Bun.stringWidth(segment);
+    if (used + size > width - 1) break;
+    kept += segment;
+    used += size;
+  }
+  return `${kept}…`;
+}
+
+// Break an overlong word only when it contains double-width characters (CJK text has no spaces).
+// Other long words, such as URLs and paths, stay whole so that they can still be copied.
+function breakWord(word: string, room: number) {
+  const graphemes = Array.from(segmenter.segment(word), s => s.segment);
+  const size = Bun.stringWidth(word);
+  if (size <= room || size === graphemes.length) return [word];
+  const pieces = [""];
+  for (const g of graphemes) {
+    if (Bun.stringWidth(pieces.at(-1)! + g) > room) pieces.push("");
+    pieces[pieces.length - 1] += g;
+  }
+  return pieces;
+}
+
+// Let the terminal soft-wrap code. Inserting line breaks or replacing spaces can change a command.
+function wrap(text: string, width: number, indent = "") {
+  const room = Math.max(width - Bun.stringWidth(indent), 12);
+  const lines: string[] = [];
+  let fence: string | undefined;
+  for (const source of text.split("\n")) {
+    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(source)?.[1];
+    if (fence || marker || /^(?: {4}| {0,3}\t)/.test(source)) {
+      if (!fence) fence = marker;
+      else if (marker?.startsWith(fence) && source.trim() === marker) fence = undefined;
+      lines.push(indent + source);
+      continue;
+    }
+    const line = source.replaceAll("\t", "    ").trimEnd();
+    if (Bun.stringWidth(line) <= room) {
+      lines.push(line && indent + line);
+      continue;
+    }
+    const lead = " ".repeat(Math.min(line.length - line.trimStart().length, Math.floor(room / 2)));
+    const space = room - lead.length;
+    let current = "";
+    for (const word of line.trim().split(/ +/).flatMap(w => breakWord(w, space))) {
+      if (current && Bun.stringWidth(current) + 1 + Bun.stringWidth(word) > space) {
+        lines.push(indent + lead + current);
+        current = word;
+      } else current = current ? `${current} ${word}` : word;
+    }
+    lines.push(indent + lead + current);
+  }
+  return lines;
+}
+
+const paragraph = (text: string, width: number, indent = "") => wrap(clean(text).trim(), width, indent);
+
+// A suggested next command. The command is never split across lines, so it can be copied.
+function hint(label: string, command: string, width: number) {
+  const line = `${label} ${command}`;
+  return Bun.stringWidth(line) <= width ? [line] : [label, `  ${command}`];
+}
+
+// Aligned "label  value" rows. Values are not wrapped: they are IDs, paths and dates.
+function fields(rows: [string, string | null][], indent = "") {
+  const present = rows.filter((row): row is [string, string] => row[1] !== null);
+  const column = Math.max(...present.map(([label]) => label.length)) + 2;
+  return present.map(([label, value]) => `${indent}${label.padEnd(column)}${value}`);
+}
+
+const pad = (n: number) => String(n).padStart(2, "0");
+function date(ms: number) {
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+const count = (n: number) => n.toLocaleString("en-US");
+const plural = (n: number, one: string, many = `${one}s`) => `${count(n)} ${n === 1 ? one : many}`;
+function size(bytes: number) {
+  if (bytes < 1024) return plural(bytes, "byte");
+  const [value, unit] = bytes < 1024 ** 2 ? [bytes / 1024, "KiB"] : [bytes / 1024 ** 2, "MiB"];
+  // A no-break space keeps the number and its unit on one line when wrapped.
+  return `${Number(value.toFixed(1))}\u00a0${unit}`;
+}
+
+// config, stats, verify
+
+function renderConfig({ settings, ...files }: ConfigView) {
+  return [
+    ...fields([["Config file", inline(files.config)], ["Archive", inline(files.database)]]),
+    "",
+    "Settings",
+    ...fields(settingRows(settings), "  "),
+  ];
+}
+
+function settingRows(group: object, prefix = ""): [string, string][] {
+  return Object.entries(group).flatMap(([key, value]): [string, string][] => {
+    const name = prefix + key;
+    if (Array.isArray(value)) return [[name, value.length ? value.map(String).join(", ") : "none"]];
+    if (value !== null && typeof value === "object") return settingRows(value, `${name}.`);
+    if (typeof value === "number" && key.endsWith("Bytes") && value >= 1024) return [[name, `${value} (${size(value)})`]];
+    return [[name, String(value)]];
+  });
+}
+
+function renderStats(stats: Stats, width: number) {
+  if (!stats.sessions) {
+    return ["The archive is empty.", ...wrap("Run omp-archive scan to list eligible sessions, then omp-archive archive.", width)];
+  }
+  return fields([
+    ["Sessions", `${count(stats.sessions)} (${count(stats.extracted)} with extracted facts)`],
+    ["Messages", count(stats.messages)],
+    ["Facts", count(stats.facts)],
+    ["Tags", count(stats.tags)],
+  ]);
+}
+
+// search
+
+const isHits = (rows: QueryResults["search"]): rows is SearchHit[] => rows.length > 0 && "snippet" in rows[0];
+
+function renderSearch(rows: QueryResults["search"], width: number) {
+  if (!rows.length) {
+    return ["No matching sessions found.", ...wrap("Try fewer or shorter words, or remove the --tag and --project filters.", width)];
+  }
+  return isHits(rows) ? renderHits(rows, width) : renderListing(rows, width);
+}
+
+function renderListing(sessions: SessionListing[], width: number) {
+  const lines = [sessions.length === 1 ? "1 recent session" : `${count(sessions.length)} recent sessions`];
+  for (const s of sessions) {
+    lines.push("", ...paragraph(s.title, width), `  ${inline(s.id)}`, `  ${date(s.modified)}  ${inline(s.project)}`);
+    if (s.summary) {
+      const summary = paragraph(s.summary, width, "  ");
+      lines.push(...summary.slice(0, 3));
+      if (summary.length > 3) lines[lines.length - 1] = truncate(`${lines.at(-1)} …`, width);
+    }
+  }
+  lines.push("", ...hint("Read a session:", "omp-archive show SESSION", width));
+  return lines;
+}
+
+function renderHits(hits: SearchHit[], width: number) {
+  const sessions = Map.groupBy(hits, hit => hit.id);
+  const lines = [`${plural(hits.length, "match", "matches")} in ${plural(sessions.size, "session")}`];
+  for (const [id, group] of sessions) {
+    lines.push("", ...paragraph(group[0].title, width), `  ${inline(id)}`, `  ${inline(group[0].project)}`);
+    for (const hit of group) {
+      lines.push(hit.entry === null ? "  Session details" : `  ${inline(hit.entry)}  ${hit.role}`);
+      lines.push(...wrap(excerpt(hit.snippet), width, "    "));
+    }
+  }
+  lines.push("", ...hint("Read a match in context:", "omp-archive show SESSION --leaf ENTRY", width));
+  return lines;
+}
+
+// facts
+
+function renderFacts(facts: FactRecord[], width: number) {
+  if (!facts.length) {
+    return ["No matching facts found.", ...wrap(`Try a shorter --subject, or remove the --tag, --project and --session filters.
+Sessions archived with --no-extract have no facts.`, width)];
+  }
+  const lines = [plural(facts.length, "fact")];
+  for (const f of facts) {
+    const sources = f.sources.map(inline).join(", ");
+    lines.push("", ...paragraph(f.subject, width), ...paragraph(f.content, width, "  "));
+    if (f.reason?.trim()) lines.push(...paragraph(`Reason: ${f.reason}`, width, "  "));
+    lines.push(`  ${f.kind}, ${f.status}, ${date(f.timestamp)}`,
+      ...wrap(`Session ${inline(f.session)}, ${f.sources.length === 1 ? "entry" : "entries"} ${sources}`, width, "  "));
+  }
+  lines.push("", ...hint("Read a source in context:", "omp-archive show SESSION --leaf ENTRY", width));
+  return lines;
+}
+
+// tree and show
+
+function header(view: SessionView, width: number) {
+  const extraction = view.prompt_version === null ? "not extracted"
+    : `extracted by ${view.extraction_models.map(inline).join(", ") || "an unknown model"}`;
+  const lines = [...paragraph(view.title, width), ...fields([
+    ["Session", inline(view.id)],
+    ["Project", inline(view.project)],
+    ["Created", date(view.created)],
+    ["Modified", date(view.modified)],
+    ["Archived", date(view.archived)],
+    ["Lineage", view.lineage && inline(view.lineage)],
+    ["Tags", view.tags.length ? view.tags.map(inline).join(", ") : null],
+    ["Facts", extraction],
+  ], "  ")];
+  if (view.summary?.trim()) lines.push("", "Summary", ...paragraph(view.summary, width, "  "));
+  return lines;
+}
+
+function author(m: ArchivedMessage) {
+  return m.role === "advisor" && m.advisor ? `advisor ${inline(m.advisor)}` : m.role;
+}
+
+// Messages whose parent is missing from the view are drawn as roots.
+function childrenOf(messages: ArchivedMessage[]) {
+  const known = new Set(messages.map(m => m.entry));
+  return Map.groupBy(messages, m => m.parent !== null && known.has(m.parent) ? m.parent : null);
+}
+
+// Draws branches only at forks. A chain of single replies stays in one column, so depth grows with the
+// number of nested forks, not with conversation length.
+function renderTree(view: SessionView, width: number) {
+  const lines = header(view, width);
+  const children = childrenOf(view.messages);
+  const ends = view.messages.filter(m => !children.has(m.entry)).length;
+  lines.push("", `${plural(view.messages.length, "message")}, ${plural(ends, "branch end")}`, "");
+  // Each tree level is three columns wide. Cut whole levels so that connectors stay aligned.
+  const maxIndent = Math.floor(width / 6) * 3;
+  const row = (prefix: string, m: ArchivedMessage) => {
+    const indent = prefix.length > maxIndent ? `…  ${prefix.slice(3 - maxIndent)}` : prefix;
+    const marks = [m.label && `[${excerpt(m.label)}]`, m.entry === view.leaf && "(current)"].filter(Boolean).join(" ");
+    // The tree query returns at most 96 characters of each message.
+    const text = excerpt(m.text) + (Array.from(m.text).length >= 96 ? "…" : "");
+    // Never shorten the entry ID: show --leaf needs all of it.
+    const head = indent + inline(m.entry);
+    const room = width - Bun.stringWidth(head);
+    lines.push(room < 8 ? head : head + truncate(`  ${author(m)}${marks && ` ${marks}`}  ${text}`, room));
+  };
+  type Branch = { first: ArchivedMessage; prefix: string; connector: string };
+  const branches = (kids: ArchivedMessage[], prefix: string): Branch[] => kids.map((first, i) =>
+    ({ first, prefix, connector: i === kids.length - 1 ? "└─ " : "├─ " })).reverse();
+  const roots = children.get(null) ?? [];
+  const stack: Branch[] = roots.length === 1 ? [{ first: roots[0], prefix: "", connector: "" }] : branches(roots, "");
+  while (stack.length) {
+    const { first, prefix, connector } = stack.pop()!;
+    const inner = prefix + (connector === "├─ " ? "│  " : connector && "   ");
+    row(prefix + connector, first);
+    let kids = children.get(first.entry) ?? [];
+    for (; kids.length === 1; kids = children.get(kids[0].entry) ?? []) row(inner, kids[0]);
+    stack.push(...branches(kids, inner));
+  }
+  if (view.messages.length) lines.push("", ...hint("Read one branch:", `omp-archive show ${inline(view.id)} --leaf ENTRY`, width));
+  return lines;
+}
+
+// previous is the entry shown just before m, or null for the first message.
+function details(m: ArchivedMessage, previous: EntryId | null) {
+  const notes: string[] = [];
+  if (m.parent !== previous) notes.push(m.parent === null ? "starts a new thread" : `reply to ${inline(m.parent)}`);
+  if (m.severity) notes.push(m.severity);
+  if (m.label) notes.push(`label ${excerpt(m.label)}`);
+  if (m.model) notes.push(`model ${inline(m.model)}${m.effort ? `, ${m.effort} effort` : ""}`);
+  if (m.preservation === "cleaned") notes.push(`inline data removed, ${size(m.original_bytes)} originally`);
+  if (m.preservation === "summarized") {
+    notes.push(`shortened by ${m.shortened_by ? inline(m.shortened_by) : "a model"}, ${size(m.original_bytes)} originally`);
+  }
+  return notes;
+}
+
+function renderShow(view: SessionView, width: number) {
+  const lines = header(view, width);
+  if (!view.messages.length) return [...lines, "", "This session has no archived messages."];
+  if ([...childrenOf(view.messages).values()].some(kids => kids.length > 1)) {
+    lines.push("", ...wrap("This session has several branches, listed in archive order. To read one branch, pass its last entry to --leaf.", width),
+      ...hint("List the branches:", `omp-archive tree ${inline(view.id)}`, width));
+  }
+  let previous: EntryId | null = null;
+  for (const m of view.messages) {
+    lines.push("", `── ${author(m)}  ${inline(m.entry)}  ${date(m.timestamp)}`);
+    const notes = details(m, previous);
+    if (notes.length) lines.push(...wrap(notes.join(", "), width, "   "));
+    lines.push(...wrap(clean(m.text, true).replace(/^\n+|\n+$/g, ""), width));
+    previous = m.entry;
+  }
+  return lines;
+}

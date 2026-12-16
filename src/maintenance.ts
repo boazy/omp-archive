@@ -1,60 +1,86 @@
 import { statSync, existsSync } from "node:fs";
-import { parseArgs } from "node:util";
 import { z } from "zod";
-import { compress } from "./compress";
+import { compress, describeCompression } from "./compress";
 import { loadSettings, paths } from "./config";
-import type { Complete } from "./domain";
+import { SessionId, type Complete, type SessionInfo } from "./domain";
+import { errorMessage } from "./errors";
 import { extract, type Knowledge } from "./extract";
 import { openModel, type ModelClient } from "./models";
 import { preserve, type SavedMessage } from "./preserve";
 import { listSessions, readSession } from "./source";
 import { Store } from "./store";
 
+/** The CLI validates user input and passes one JSON request as `argv[2]`. */
+const Request = z.strictObject({
+  command: z.enum(["scan", "archive", "maintain"]),
+  olderThan: z.int().min(0).max(36500).optional(),
+  project: z.string().min(1).optional(),
+  session: SessionId.optional(),
+  dryRun: z.boolean(),
+  extract: z.boolean(),
+  text: z.boolean(),
+}).refine(r => r.command !== "maintain" || (r.project === undefined && r.session === undefined), {
+  error: "maintain covers every project. Use archive to select a project or session.",
+});
+type Request = z.infer<typeof Request>;
+
+const DAY_MS = 86_400_000;
+const TITLE_WIDTH = 72;
+
 async function main() {
-  const { positionals, values } = parseArgs({ args: process.argv.slice(2), allowPositionals: true, options: {
-    "dry-run": { type: "boolean" }, "no-extract": { type: "boolean" },
-    "older-than": { type: "string" }, project: { type: "string" }, session: { type: "string" },
-  } });
-  const [command] = z.tuple([z.enum(["scan", "archive", "maintain"])]).parse(positionals);
+  const request = Request.parse(JSON.parse(process.argv[2] ?? ""));
+  const { command, text } = request;
   const settings = await loadSettings();
-  const dryRun = command === "scan" || !!values["dry-run"];
-  const infer = settings.extraction.enabled && !values["no-extract"];
-  const days = values["older-than"] === undefined ? settings.archiveAfterDays :
-    parseInt(z.string().regex(/^\d{1,5}d?$/, "Expected days, e.g. 21d").parse(values["older-than"]), 10);
-  if (command === "maintain" && (values.project || values.session)) {
-    throw new Error("Maintenance compresses across projects. Use archive for a targeted import.");
+  const dryRun = command === "scan" || request.dryRun;
+  const infer = settings.extraction.enabled && request.extract;
+  const days = request.olderThan ?? settings.archiveAfterDays;
+  if (command === "maintain") {
+    const lines = describeCompression(await compress(settings.compressAfterDays, dryRun, text));
+    // Machine stdout carries only archive results, so the compression summary goes to stderr.
+    if (text) console.log(`${lines.join("\n")}\n`);
+    else console.error(lines.join("\n"));
   }
-  if (command === "maintain") await compress(settings.compressAfterDays, dryRun);
-  const before = Date.now() - days * 86_400_000;
-  const sessions = (await listSessions()).filter(s => (!values.project || s.project === values.project) &&
-    (values.session === undefined || values.session === s.id));
-  if (values.session !== undefined && !sessions.length) throw new Error("No such OMP session");
+  const before = Date.now() - days * DAY_MS;
+  const sessions = (await listSessions()).filter(s => (!request.project || s.project === request.project) &&
+    (request.session === undefined || request.session === s.id));
+  if (request.session !== undefined && !sessions.length) {
+    const scope = request.project ? ` in ${oneLine(request.project)}` : "";
+    throw new Error(`No OMP session${scope} has the ID ${oneLine(request.session)}.`);
+  }
   const { database } = paths();
   const store = dryRun && !existsSync(database) ? undefined : new Store(database, dryRun);
   let client: ModelClient | undefined;
-  const complete: Complete | undefined = infer ? async (system, input) => {
+  const complete: Complete | undefined = infer ? async (system, input, decode) => {
     client ??= await openModel(settings.extraction);
-    return client.complete(system, input);
+    return client.complete(system, input, decode);
   } : undefined;
-  let failed = 0;
+  const tally: Tally = { total: sessions.length, recent: 0, current: 0, listed: 0, archived: 0, messages: 0, changed: 0, empty: 0, failed: 0 };
+  const listing: string[] = [];
   try {
     for (const info of sessions) {
-      if (info.modified > before || store?.current(info, infer)) continue;
+      if (info.modified > before) { tally.recent++; continue; }
+      if (store?.current(info, infer)) { tally.current++; continue; }
       if (dryRun) {
-        console.log(JSON.stringify({ session: info.id, project: info.project, title: info.title, modified: info.modified }));
+        tally.listed++;
+        if (!text) {
+          console.log(JSON.stringify({ session: info.id, project: info.project, title: info.title, modified: info.modified }));
+          continue;
+        }
+        const note = infer && store?.current(info, false) ? ", archived without facts" : "";
+        listing.push(`${info.id}\n  ${title(info)}\n  ${oneLine(info.project)}, last changed ${day(info.modified)}${note}\n`);
         continue;
       }
       try {
         const snapshot = statSync(info.file);
-        if (snapshot.mtimeMs > before) continue;
+        if (snapshot.mtimeMs > before) { tally.changed++; continue; }
         const conversation = await readSession(info);
-        if (!conversation.messages.length) continue;
+        if (!conversation.messages.length) { tally.empty++; continue; }
         const saved: SavedMessage[] = [];
         for (const message of conversation.messages) saved.push(await preserve(message, settings, complete));
         const save = (knowledge?: Knowledge) => {
           const now = statSync(info.file);
           if (snapshot.size !== now.size || snapshot.mtimeMs !== now.mtimeMs || snapshot.ino !== now.ino) {
-            throw new Error("Source changed while archiving");
+            throw new Error("the session file changed while it was being archived");
           }
           store!.save(conversation, saved, knowledge);
         };
@@ -65,25 +91,95 @@ async function main() {
           } catch (error) {
             // A subsequent run retries missing facts. Don't replace an existing extraction on failure.
             if (!store!.current(info, false)) save();
-            throw error;
+            throw new Error(`fact extraction failed: ${errorMessage(error)}`);
           }
         }
         save(knowledge);
-        console.log(JSON.stringify({ session: info.id, messages: saved.length, extracted: infer }));
+        tally.archived++;
+        tally.messages += saved.length;
+        if (text) {
+          console.log(`Archived ${info.id} (${count(saved.length, "message")}${infer ? ", with facts" : ""})\n  ${title(info)}`);
+        } else {
+          console.log(JSON.stringify({ session: info.id, messages: saved.length, extracted: infer }));
+        }
       } catch (error) {
-        failed++;
-        console.error(`${info.id}: ${error instanceof Error ? error.message : String(error)}`);
+        tally.failed++;
+        console.error(`${text ? "Could not archive " : ""}${info.id}: ${clean(errorMessage(error))}`);
       }
     }
   } finally {
     store?.close();
     await client?.close();
   }
-  if (failed) throw new Error(`${failed} session(s) could not be fully archived. Originals were not deleted.`);
+  if (listing.length) console.log(`${count(listing.length, "session")} to archive:\n\n${listing.join("\n")}`);
+  const lines = text ? summary(request, tally, { days, dryRun, infer }) : [];
+  if (lines.length) console.log(lines.join("\n"));
+  if (tally.failed) {
+    throw new Error(`${count(tally.failed, "session")} could not be fully archived. `
+      + "Their OMP session files are unchanged. Run the same command again to retry.");
+  }
+}
+
+/** Session counts for one run. Each session is counted once, by the first reason that applies. */
+type Tally = { total: number; recent: number; current: number; listed: number; archived: number; messages: number;
+  changed: number; empty: number; failed: number };
+
+function summary(request: Request, t: Tally, run: { days: number; dryRun: boolean; infer: boolean }): string[] {
+  const scope = request.session !== undefined ? "" : request.project ? ` in ${oneLine(request.project)}` : "";
+  if (!t.total) return [`No OMP sessions found${scope}.`];
+  const lines: string[] = [];
+  if (t.listed) {
+    const next = request.command === "scan" ? 'run "omp-archive archive" with the same options' : "run the same command without --dry-run";
+    lines.push(`Nothing was written. To archive ${t.listed === 1 ? "this session" : "these sessions"}, ${next}.`);
+  }
+  if (t.archived) lines.push("", `Archived ${count(t.archived, "session")} with ${count(t.messages, "message")}.`);
+  if (!run.infer && (t.listed || t.archived)) {
+    const verb = run.dryRun ? "will not be" : "were not";
+    lines.push(request.extract
+      ? `Facts ${verb} extracted because extraction.enabled is false in the config.`
+      : `Facts ${verb} extracted because of --no-extract.`);
+  }
+  if (t.changed) lines.push(`Skipped ${count(t.changed, "session")} that changed during this run.`);
+  if (t.empty) lines.push(`Skipped ${count(t.empty, "session")} with no messages.`);
+  if (!t.listed && !t.archived && !t.failed) {
+    if (!t.changed && !t.empty) lines.push(`No sessions${scope} need archiving.`);
+    if (t.recent) lines.push(`${count(t.recent, "session")} changed in the last ${count(run.days, "day")}.`);
+    if (t.current) lines.push(`${count(t.current, "session")} ${t.current === 1 ? "is" : "are"} already archived and unchanged.`);
+  }
+  return lines;
+}
+
+function count(n: number, one: string, many = `${one}s`) {
+  return `${n} ${n === 1 ? one : many}`;
+}
+
+function day(ms: number) {
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+function title(info: SessionInfo) {
+  const value = oneLine(info.title) || "(untitled)";
+  return value.length > TITLE_WIDTH ? `${value.slice(0, TITLE_WIDTH - 1)}…` : value;
+}
+
+function oneLine(value: string) {
+  return clean(value.replace(/\s+/g, " ")).trim();
+}
+
+/** Makes untrusted text safe for a terminal: no control or bidirectional characters, no credentials. */
+function clean(value: string) {
+  return value
+    .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, "?")
+    .replace(/\b(authorization["']?\s*[:=]\s*["']?)(?:(?:Bearer|Basic)\s+)?[^\s"',;&]+/gi, "$1[redacted]")
+    .replace(/\b(Bearer\s+)[\w.~+/=-]{8,}/gi, "$1[redacted]")
+    .replace(/\b(api[_-]?key|access[_-]?token|token|secret|password)(["']?\s*[:=]\s*["']?)[^\s"',;&]+/gi, "$1$2[redacted]")
+    .replace(/([?&]key=)[^\s&#]+/gi, "$1[redacted]")
+    .replace(/\b(sk|pk|rk)-[\w-]{12,}/g, "[redacted]");
 }
 
 process.umask(0o077);
 try { await main(); } catch (error) {
-  console.error(error instanceof Error ? error.message : String(error));
+  console.error(clean(errorMessage(error)));
   process.exitCode = 1;
 }

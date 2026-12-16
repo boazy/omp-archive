@@ -2,6 +2,7 @@ import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { z } from "zod";
 import { Selector } from "./domain";
+import { errorMessage } from "./errors";
 
 const days = z.int().min(0).max(36500);
 export const Settings = z.strictObject({
@@ -33,5 +34,11 @@ export function paths() {
 
 export async function loadSettings(file = paths().config): Promise<Settings> {
   const source = Bun.file(file);
-  return Settings.parse(await source.exists() ? Bun.TOML.parse(await source.text()) : {});
+  if (!await source.exists()) return Settings.parse({});
+  const contents = await source.text();
+  try {
+    return Settings.parse(Bun.TOML.parse(contents));
+  } catch (error) {
+    throw new Error(`Check ${file}:\n${errorMessage(error)}`, { cause: error });
+  }
 }

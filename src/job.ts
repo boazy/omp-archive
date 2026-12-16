@@ -13,7 +13,7 @@ export class DailyTime {
     const m = /^(\d{1,2}):(\d{2})$/.exec(text);
     const hour = m ? Number(m[1]) : NaN;
     const minute = m ? Number(m[2]) : NaN;
-    if (!(hour <= 23 && minute <= 59)) throw new Error(`Invalid --time "${text}"; expected HH:MM (00:00-23:59)`);
+    if (!(hour <= 23 && minute <= 59)) throw new Error(`Invalid --time "${text}". Use a local time from 00:00 to 23:59, such as 04:30.`);
     return new DailyTime(hour, minute);
   }
 
@@ -88,36 +88,40 @@ export async function manageJob(action: string, time: string | undefined, ctx: J
   const s = scheduler(ctx);
   const st = await s.state();
   const requireInstalled = () => {
-    if (!st.installed) throw new Error("Job is not installed; run `omp-archive job install` first");
+    if (!st.installed) throw new Error("The maintenance job is not installed. Run 'omp-archive job install' first.");
   };
   switch (act) {
     case "install":
     case "edit":
       if (act === "edit") requireInstalled();
       await s.write(at, st);
-      ctx.log(`${st.installed ? "Updated" : "Installed"} ${s.name} job at ${s.location}: daily at ${at} (${st.enabled ? "enabled" : "disabled"})`);
-      if (!st.enabled) ctx.log("Run `omp-archive job enable` to activate it.");
+      ctx.log(`${st.installed ? "Updated" : "Installed"} the daily maintenance job for ${at} local time.`);
+      if (!st.enabled) ctx.log("The job is disabled. Run 'omp-archive job enable' to start the schedule.");
       return;
     case "enable":
       requireInstalled();
       if (!st.enabled) await s.enable();
-      ctx.log(`Enabled ${s.name} job${st.time ? `: daily at ${st.time}` : ""}`);
+      ctx.log(`Daily maintenance is enabled${st.time ? ` for ${st.time} local time` : ""}.`);
       return;
     case "disable":
       requireInstalled();
       if (st.enabled) await s.disable();
-      ctx.log(`Disabled ${s.name} job`);
+      ctx.log("Daily maintenance is disabled. Run 'omp-archive job enable' to resume.");
       return;
     case "uninstall":
       if (st.installed || st.enabled) await s.remove(st);
-      ctx.log(st.installed ? `Uninstalled ${s.name} job` : "Job is not installed");
+      ctx.log(st.installed ? "Removed the schedule. Your archive is unchanged." : "Job is not installed");
       return;
     case "status":
-      ctx.log(`Scheduler: ${s.name}`);
-      ctx.log(`Definition: ${s.location}`);
       ctx.log(`State: ${st.installed ? (st.enabled ? "enabled" : "disabled") : "not installed"}`);
-      if (st.installed) ctx.log(`Schedule: ${st.time ? `daily at ${st.time}` : "unrecognized"}`);
-      ctx.log(`Command: ${ctx.command.join(" ")}`);
+      ctx.log(`Scheduler: ${s.name}`);
+      if (!st.installed) {
+        ctx.log("Run 'omp-archive job install' to create a daily schedule.");
+        return;
+      }
+      ctx.log(`Schedule: ${st.time ? `daily at ${st.time}` : "unknown"}`);
+      ctx.log(`Location: ${s.location}`);
+      if (!st.enabled) ctx.log("Run 'omp-archive job enable' to start the schedule.");
       for (const note of s.notes ?? []) ctx.log(note);
       return;
   }

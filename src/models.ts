@@ -21,7 +21,7 @@ import {
 	shouldDisableReasoning,
 	toReasoningEffort,
 } from "@oh-my-pi/pi-coding-agent/thinking/levels";
-import { type Complete, ModelId, type ModelPlan, type Selector } from "./domain";
+import { type Complete, InvalidReply, ModelId, type ModelPlan, type Selector } from "./domain";
 
 export interface ModelClient {
 	complete: Complete;
@@ -211,9 +211,9 @@ function responseText(message: AssistantMessage): string {
 	return text.trim();
 }
 
-/** Tries each candidate in order until one returns text; only `system` and `input` are sent. */
+/** Try the next configured candidate if the reply fails this operation's validation. */
 export function createComplete(candidates: readonly Candidate[], backend: ModelBackend): Complete {
-	return async (system, input) => {
+	return async (system, input, decode) => {
 		const request = { system: redactCredentials(system), input: redactCredentials(input) };
 		const attempts: { model: ModelId; reason: string }[] = [];
 		for (const c of candidates) {
@@ -242,7 +242,12 @@ export function createComplete(candidates: readonly Candidate[], backend: ModelB
 				attempts.push({ model: c.id, reason: "empty response" });
 				continue;
 			}
-			return { text, model: c.id };
+			try {
+				return { value: decode(text), model: c.id };
+			} catch (error) {
+				if (!(error instanceof InvalidReply)) throw error;
+				attempts.push({ model: c.id, reason: reasonText(error) });
+			}
 		}
 		throw new ModelCompletionError(attempts);
 	};

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { EntryId, type Complete, type Message, type ModelId } from "./domain";
+import { EntryId, type Complete, InvalidReply, type Message, type ModelId } from "./domain";
 
 export const promptVersion = 1;
 const factSchema = z.object({
@@ -72,28 +72,45 @@ function inputRow({ id, role, timestamp, text }: Message) {
   return { id, role, timestamp, text };
 }
 
+function decodeExtraction(text: string, roles: ReadonlyMap<EntryId, Message["role"]>) {
+  const raw = text.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i, "$1");
+  let json: unknown;
+  try {
+    json = JSON.parse(raw);
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    // Engine parse errors can quote private conversation text. Preserve only the offset.
+    const position = /\bposition (\d+)\b/.exec(error.message)?.[1];
+    throw new InvalidReply(`Invalid extraction JSON${position ? ` at position ${position}` : ""} (${raw.length} characters)`);
+  }
+  const parsed = response.safeParse(json);
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    throw new InvalidReply(`Invalid extraction field ${issue.path.join(".") || "root"}: ${issue.code}`);
+  }
+  for (const [index, fact] of parsed.data.facts.entries()) {
+    if (fact.sources.some(id => !roles.has(id))) {
+      throw new InvalidReply(`facts.${index}.sources cites a message outside the provided branch`);
+    }
+  }
+  return parsed.data;
+}
+
 export async function extract(messages: Message[], budget: number, complete: Complete): Promise<Knowledge> {
   const facts: Fact[] = [];
   const summaries: string[] = [];
   const tags = new Set<string>();
   const models = new Set<ModelId>();
   for (const { context, batch } of chunks(messages, budget)) {
-    const reply = await complete(prompt, JSON.stringify({ context: context.map(inputRow), messages: batch.map(inputRow) }));
-    const raw = reply.text.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i, "$1");
-    let result: z.infer<typeof response>;
-    try {
-      result = response.parse(JSON.parse(raw));
-    } catch {
-      throw new Error(`Invalid extraction JSON from ${reply.model}; no facts saved`);
-    }
-    models.add(reply.model);
+    const roles = new Map([...context, ...batch].map(m => [m.id, m.role]));
+    const input = JSON.stringify({ context: context.map(inputRow), messages: batch.map(inputRow) });
+    const { value: result, model } = await complete(prompt, input, text => decodeExtraction(text, roles));
+    models.add(model);
     summaries.push(result.summary);
     for (const tag of result.tags) tags.add(tag.toLowerCase());
     const current = new Set(batch.map(m => m.id));
-    const roles = new Map([...context, ...batch].map(m => [m.id, m.role]));
     for (const fact of result.facts) {
       const sources = [...new Set(fact.sources)];
-      if (sources.some(id => !roles.has(id))) throw new Error("Extraction cited a message outside the provided branch");
       if (!sources.some(id => current.has(id))) continue;
       if (fact.kind === "decision" && sources.some(id => roles.get(id) !== "assistant")) continue;
       facts.push({ ...fact, sources });

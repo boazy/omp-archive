@@ -35,23 +35,23 @@ test("remove oversized inline material before any model invocation", async () =>
 
 test("oversized UTF-8 text is shortened after cleanup and never silently clipped", async () => {
   const text = "data:image/png;base64,AA== " + "界".repeat(11000);
-  const saved = await preserve({ ...chosen, text }, settings, async (_, input) => {
+  const saved = await preserve({ ...chosen, text }, settings, async (_, input, decode) => {
     expect(input).not.toContain("base64");
     expect(input.endsWith("界")).toBe(true);
-    return { text: "The boundary", model };
+    return { value: decode("The boundary"), model };
   });
   expect(saved).toMatchObject({ preservation: "summarized", shortenedBy: model, text: "The boundary" });
   await expect(preserve({ ...chosen, text }, settings)).rejects.toThrow("disabled");
-  await expect(preserve({ ...chosen, text }, settings, async () => ({ text, model }))).rejects.toThrow("size check");
+  await expect(preserve({ ...chosen, text }, settings, async (_, __, decode) => ({ value: decode(text), model }))).rejects.toThrow("size check");
 });
 
 test("a custom cap applies to UTF-8 bytes and chunks preserve code points", async () => {
   const config = Settings.parse({ maxMessageBytes: 128, extraction: { chunkBytes: 1024 } });
   const original = "界".repeat(560);
   const pieces: string[] = [];
-  const saved = await preserve({ ...question, text: original }, config, async (_, part) => {
+  const saved = await preserve({ ...question, text: original }, config, async (_, part, decode) => {
     pieces.push(part);
-    return { text: "short", model };
+    return { value: decode("short"), model };
   });
   expect(pieces.join("")).toBe(original);
   expect(saved.text).toBe("short\nshort");
@@ -63,17 +63,17 @@ const evidence = { summary: "Kept SQLite for embedded use.", tags: ["local"], fa
 test("decision claims are accepted only for exclusively assistant citations", async () => {
   const facts = [[question.id], [advice.id], [advice.id, chosen.id], [chosen.id]].map(sources => ({ ...decision, sources }));
   const suggestion: Fact = { ...decision, kind: "recommendation", sources: [advice.id] };
-  const k = await extract([question, advice, chosen], 65536, async () => ({
-    model, text: JSON.stringify({ ...evidence, facts: [...facts, suggestion] }),
+  const k = await extract([question, advice, chosen], 65536, async (_, __, decode) => ({
+    model, value: decode(JSON.stringify({ ...evidence, facts: [...facts, suggestion] })),
   }));
   expect(k.facts).toEqual([decision, suggestion]);
 });
 
 test("a sibling cannot provide evidence or influence the other branch", async () => {
   const prompts: string[] = [];
-  const result = extract(conversation.messages, 65536, async (_, input) => {
+  const result = extract(conversation.messages, 65536, async (_, input, decode) => {
     prompts.push(input);
-    return { text: JSON.stringify(evidence), model };
+    return { value: decode(JSON.stringify(evidence)), model };
   });
   await expect(result).rejects.toThrow("outside");
   expect(prompts[0]).not.toContain("DuckDB");

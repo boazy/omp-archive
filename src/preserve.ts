@@ -1,5 +1,5 @@
 import type { Settings } from "./config";
-import type { Complete, Message, ModelId } from "./domain";
+import { type Complete, InvalidReply, type Message, type ModelId } from "./domain";
 
 export interface SavedMessage extends Message {
   originalBytes: number;
@@ -41,11 +41,13 @@ export async function preserve(message: Message, settings: Settings, complete?: 
   do {
     const summaries = [];
     for (const part of parts(text, chunk)) {
-      const reply = await complete(system, part);
-      if (!reply.text.trim() || Buffer.byteLength(reply.text) > target) {
-        throw new Error(`Shortening ${message.id} failed the output size check; original retained in OMP`);
-      }
-      summaries.push(reply.text);
+      const reply = await complete(system, part, output => {
+        if (!output.trim() || Buffer.byteLength(output) > target) {
+          throw new InvalidReply(`Shortened message failed the size check: expected 1 to ${target} bytes`);
+        }
+        return output;
+      });
+      summaries.push(reply.value);
       shortenedBy = reply.model;
     }
     text = summaries.join("\n");

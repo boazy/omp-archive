@@ -39,7 +39,8 @@ export const program = new Command(NAME)
   .addHelpText("after", `\n${heading("Start here:")}
   ${NAME} source scan
   ${NAME} source import --no-extract
-  ${NAME} fact search backup schedule
+  ${NAME} fact search lamp,light bulb
+  ${NAME} ask "Which desk lamp did I pick?"
 
 For command help, run ${NAME} help <command> [subcommand] or add -h.
 The omp-archive command runs the same program.`);

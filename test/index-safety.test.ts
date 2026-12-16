@@ -247,6 +247,25 @@ test("an older catalog format is replaced along with its files", async () => {
   expect(verifyIndex(settings).problems).toEqual([]);
 });
 
+test("clearing an incomplete catalog still honors surviving reader leases", async () => {
+  const store = await archive(furniture);
+  await syncIndex(store, settings, { open: embedder().open });
+  const file = activeFile();
+  const reader = openReader(settings, store.identity());
+  try {
+    tamper("DROP TABLE queries");
+    expect(() => openReader(settings, store.identity())).toThrow("queries");
+    expect(clearIndex()).toBe(true);
+    expect(existsSync(file)).toBe(true);
+    expect(leases()).toBe(1);
+  } finally {
+    reader.close();
+    store.close();
+  }
+  expect(pruneIndex(settings, 90).generations).toBe(1);
+  expect(existsSync(file)).toBe(false);
+});
+
 test("leases: dead readers are forgotten, failed opens leave none, and clear keeps files live readers map", async () => {
   const store = await archive(furniture);
   await syncIndex(store, settings, { open: embedder().open });

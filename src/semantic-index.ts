@@ -98,7 +98,7 @@ export interface GenerationRow {
 
 export class IndexUnavailable extends Error {}
 
-type Access = "read" | "write" | "create";
+type Access = "read" | "write" | "create" | "clear";
 
 /** The catalog database. */
 export class Catalog {
@@ -115,9 +115,9 @@ export class Catalog {
     return Catalog.connect(readonly ? "read" : "create");
   }
 
-  /** A writable connection to an existing catalog, for leases and the query cache. Never creates or converts one. */
-  static attach(): Catalog | undefined {
-    try { return Catalog.connect("write"); } catch (error) {
+  /** Attach to an existing catalog. Only explicit cleanup may restore missing tables to honor remaining leases. */
+  static attach(access: "write" | "clear" = "write"): Catalog | undefined {
+    try { return Catalog.connect(access); } catch (error) {
       if (error instanceof IndexUnavailable) throw error;
       return undefined;
     }
@@ -141,7 +141,18 @@ export class Catalog {
     try {
       db.exec("PRAGMA busy_timeout=5000");
       const { user_version: version } = db.query<{ user_version: number }, []>("PRAGMA user_version").get()!;
-      if (version !== CATALOG_FORMAT) {
+      if (version === CATALOG_FORMAT) {
+        const tables = db.query<{ name: string }, []>("SELECT name FROM sqlite_schema WHERE type='table'").all();
+        const missing = Object.keys(CATALOG_TABLES).filter(name => !tables.some(t => t.name === name));
+        if (missing.length) {
+          if (access !== "clear") {
+            throw new IndexUnavailable(`The semantic index catalog is missing tables: ${missing.join(", ")}. Run 'ompa embedding clear', then 'ompa embedding sync'.`);
+          }
+          // A missing cache or checkpoint table does not invalidate leases on mapped generations.
+          // Recreate only absent tables and indexes so clear can retire those generations normally.
+          db.transaction(() => db.exec(catalogSchema)).immediate();
+        }
+      } else {
         const objects = db.query<{ type: string; name: string; tbl_name: string }, []>(
           "SELECT type,name,tbl_name FROM sqlite_master WHERE name NOT LIKE 'sqlite\\_%' ESCAPE '\\'").all();
         if (version > CATALOG_FORMAT) {
@@ -994,7 +1005,7 @@ export function clearIndex(): boolean {
   try {
     let catalog: Catalog | undefined;
     // An unreadable catalog has no leases to honour.
-    try { catalog = Catalog.attach(); } catch { catalog = undefined; }
+    try { catalog = Catalog.attach("clear"); } catch { catalog = undefined; }
     let held = false;
     if (catalog) {
       const db = catalog.db;

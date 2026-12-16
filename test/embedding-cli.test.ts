@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -142,6 +143,18 @@ test("status, dry run, sync, semantic and hybrid search, verify, prune and clear
   expect(json<Status>("embedding", "status").index.generation!.precision).toBe("fp16");
   ok("embedding", "prune");
   expect(readdirSync(join(home, "cache/omp-archive/embeddings")).filter(f => f.endsWith(".vec"))).toEqual(["gen-000002.vec"]);
+  // Losing a table leaves user_version untouched. Ordinary operations must fail closed, but clear must recover.
+  const damaged = new Database(catalog);
+  try { damaged.exec("DROP TABLE readers"); } finally { damaged.close(); }
+  const broken = json<Status>("embedding", "status");
+  expect(broken.index.problem).toContain("readers");
+  expect(broken.next.join(" ")).not.toContain("embedding rebuild");
+  expect(run("embedding", "verify").code).toBe(1);
+  expect(run("embedding", "sync").err).toContain("embedding clear");
+  expect(json<Explained>("fact", "search", "armchair", "--explain").retrieval.used).toBe("keyword");
+  ok("embedding", "clear");
+  expect(json<SyncResult>("embedding", "sync").generation).toBe(1);
+  expect(json<{ subject: string }[]>("fact", "search", "seat", "bought", "-R", "semantic")[0].subject).toBe("Study armchair");
   expect(ok("embedding", "clear")).toContain("deleted");
   expect(json<Status>("embedding", "status").index.generation).toBeNull();
 }, 60_000);

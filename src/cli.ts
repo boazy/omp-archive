@@ -483,8 +483,10 @@ outputOptions(embedding.command("status")
       const next: string[] = [];
       if (!ready) next.push(model.problem ?? `Run '${NAME} embedding model install' to download ${name} (${quantization}) once.`);
       if (!settings.embedding.enabled) next.push("Set enabled = true under [embedding] in config.toml to use semantic retrieval.");
-      if (index.problem) next.push(`Run '${NAME} embedding verify' to diagnose the index, then '${NAME} embedding rebuild'.`);
-      else if (settings.embedding.enabled && ready && !store) next.push(`Import sessions first with '${NAME} source import'.`);
+      if (index.problem) {
+        // Catalog errors already give recovery instructions. Rebuild alone cannot fix a broken catalog.
+        if (index.generation) next.push(`Run '${NAME} embedding verify' to diagnose the index, then '${NAME} embedding rebuild'.`);
+      } else if (settings.embedding.enabled && ready && !store) next.push(`Import sessions first with '${NAME} source import'.`);
       else if (settings.embedding.enabled && ready && (!index.generation || index.pending || index.matches?.profile === false || index.matches?.archive === false)) {
         next.push(index.matches && (!index.matches.profile || !index.matches.archive) ? `Run '${NAME} embedding rebuild'.` : `Run '${NAME} embedding sync' to index pending documents.`);
       }

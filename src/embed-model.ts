@@ -32,8 +32,11 @@ export interface ModelSpec {
   prefixes: { query: string; passage: string };
   languages: string;
   /**
-   * Weakest cosine similarity kept as a semantic candidate. Calibrated on labeled negatives in the
-   * synthetic benchmark; E5 similarities cluster high, so this is model-specific, never universal.
+   * Weakest cosine similarity kept as a semantic candidate. Model-specific, never universal: E5
+   * similarities cluster high. Calibrated on benchmarks/semantic.toml, where labeled answers scored
+   * 0.75 to 0.89 and the best match for unanswerable questions about 0.80. No floor separates them, so
+   * this one sits just under the weakest answer and only removes far neighbours; candidateLimit and
+   * the evaluation engines handle the rest.
    */
   similarityFloor: number;
   /** Tokenizer and configuration files shared by every weight variant. */
@@ -52,7 +55,7 @@ export const models: Record<ModelName, ModelSpec> = {
     maxTokens: 512,
     prefixes: { query: "query: ", passage: "passage: " },
     languages: "about 100 languages, including cross-language matches",
-    similarityFloor: 0.75,
+    similarityFloor: 0.74,
     common: [
       { file: "config.json", size: 658, sha256: "cb99455288675345e1a4f411438d5d0adbba5fbd3a67ea4fb03c015433b996c1" },
       { file: "tokenizer.json", size: 17082730, sha256: "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39" },

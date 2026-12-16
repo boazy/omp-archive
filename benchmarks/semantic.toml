@@ -1,0 +1,518 @@
+# Synthetic benchmark for semantic and hybrid retrieval.
+#
+# Everything here is invented: the people, products, projects and conversations do not describe
+# anyone's real archive. Questions are written so that many share no search word with the facts that
+# answer them, some cross languages, and some name exact identifiers that only keywords match well.
+#
+#   ompa benchmark run benchmarks/semantic.toml -R keyword -e direct
+#   ompa benchmark run benchmarks/semantic.toml -R semantic -e direct    # needs 'ompa embedding model install'
+#   ompa benchmark run benchmarks/semantic.toml -R hybrid -e direct --precision fp16
+#
+# Semantic runs embed this file's facts in memory with the local model. Nothing is sent anywhere.
+
+name = "semantic-synthetic"
+description = "Paraphrases, cross-language questions, exact identifiers, rejected alternatives, filters and unanswerable questions."
+engine = "direct"
+retrieval = "keyword"
+limit = 10
+
+[[scales]]
+name = "base"
+distractors = 0
+
+[[scales]]
+name = "1000-distractors"
+distractors = 1000
+words = ["chair", "database", "kettle", "backup", "router", "bike"]
+
+# --- Study furniture -------------------------------------------------------------------------------
+
+[[sessions]]
+id = "sem-study"
+slug = "study-furniture"
+title = "Furniture for the study"
+project = "/home/ines"
+
+[[sessions.messages]]
+id = "st-1"
+role = "user"
+at = "2026-02-03T10:00:00"
+text = "I keep getting back pain at the desk. Fabric armchair or the leather one?"
+
+[[sessions.messages]]
+id = "st-2"
+parent = "st-1"
+role = "assistant"
+at = "2026-02-03T10:04:00"
+text = "Noted: you ordered the blue fabric armchair with lumbar support; the leather model was too warm."
+
+[[sessions.facts]]
+slug = "armchair-order"
+kind = "user_action"
+subject = "Study armchair"
+content = "Ordered the blue fabric armchair with lumbar support."
+sources = ["st-2"]
+
+[[sessions.facts]]
+slug = "leather-rejected"
+kind = "finding"
+status = "rejected"
+subject = "Leather armchair"
+content = "The leather model felt too warm in summer."
+sources = ["st-2"]
+
+[[sessions.facts]]
+slug = "back-pain"
+kind = "finding"
+subject = "Posture"
+content = "Back pain came from sitting at the desk for long hours."
+sources = ["st-1"]
+
+# --- Notes storage ---------------------------------------------------------------------------------
+
+[[sessions]]
+id = "sem-notes"
+slug = "notes-storage"
+title = "Where to keep the notes app data"
+project = "/home/ines/code/notes"
+
+[[sessions.messages]]
+id = "no-1"
+role = "user"
+at = "2026-03-11T14:00:00"
+text = "Should the notes app use PostgreSQL or something embedded?"
+
+[[sessions.messages]]
+id = "no-2"
+parent = "no-1"
+role = "assistant"
+at = "2026-03-11T14:06:00"
+text = "Going with SQLite in a single file; PostgreSQL needs a server to deploy and patch."
+
+[[sessions.facts]]
+slug = "sqlite-decision"
+kind = "decision"
+subject = "Notes storage"
+content = "Keep the notes in SQLite, one local file."
+reason = "No server to run or patch."
+sources = ["no-2"]
+
+[[sessions.facts]]
+slug = "postgres-rejected"
+kind = "finding"
+status = "rejected"
+subject = "PostgreSQL"
+content = "PostgreSQL was dropped because it needs a separate server to deploy and maintain."
+sources = ["no-2"]
+
+[[sessions.facts]]
+slug = "wal-mode"
+kind = "solution"
+subject = "Write-ahead log"
+content = "Enabled journal_mode=WAL so readers no longer block the writer."
+sources = ["no-2"]
+
+# --- Editor freezes --------------------------------------------------------------------------------
+
+[[sessions]]
+id = "sem-editor"
+slug = "editor-freeze"
+title = "Editor stops responding on save"
+project = "/home/ines/code/notes"
+
+[[sessions.messages]]
+id = "ed-1"
+role = "user"
+at = "2026-03-20T09:00:00"
+text = "The editor hangs for seconds whenever I save a large file, and the log shows E1042."
+
+[[sessions.messages]]
+id = "ed-2"
+parent = "ed-1"
+role = "assistant"
+at = "2026-03-20T09:15:00"
+text = "A synchronous fsync on the main thread was blocking the event loop; moving it to a worker fixed it."
+
+[[sessions.facts]]
+slug = "fsync-cause"
+kind = "finding"
+subject = "Save stalls"
+content = "A synchronous fsync on the main thread blocked the event loop during saves."
+sources = ["ed-2"]
+
+[[sessions.facts]]
+slug = "worker-fix"
+kind = "solution"
+subject = "Save in a worker"
+content = "Moving the flush to a background worker removed the pauses."
+sources = ["ed-2"]
+
+[[sessions.facts]]
+slug = "e1042"
+kind = "finding"
+subject = "Error E1042"
+content = "E1042 in the log means the watcher queue overflowed; raising fs.inotify.max_user_watches to 524288 cleared it."
+sources = ["ed-1"]
+
+# --- Energy bill -----------------------------------------------------------------------------------
+
+[[sessions]]
+id = "sem-energy"
+slug = "energy-bill"
+title = "Lowering the electricity bill"
+project = "/home/ines"
+
+[[sessions.messages]]
+id = "en-1"
+role = "user"
+at = "2026-01-15T20:00:00"
+text = "The bill doubled in December. What can I change?"
+
+[[sessions.messages]]
+id = "en-2"
+parent = "en-1"
+role = "assistant"
+at = "2026-01-15T20:10:00"
+text = "You set the heat pump to run on the night tariff and swapped the dryer for a drying rack."
+
+[[sessions.facts]]
+slug = "night-tariff"
+kind = "user_action"
+subject = "Heat pump schedule"
+content = "Set the heat pump to run mostly during the cheap night tariff."
+sources = ["en-2"]
+
+[[sessions.facts]]
+slug = "drying-rack"
+kind = "user_action"
+subject = "Laundry"
+content = "Replaced tumble drying with a drying rack."
+sources = ["en-2"]
+
+# --- Cross-language sessions -----------------------------------------------------------------------
+
+[[sessions]]
+id = "sem-kitchen-de"
+slug = "kueche-geraete"
+title = "Neuer Wasserkocher"
+project = "/home/ines"
+
+[[sessions.messages]]
+id = "kd-1"
+role = "user"
+at = "2026-02-20T08:00:00"
+text = "Glas oder Edelstahl für den Wasserkocher?"
+
+[[sessions.messages]]
+id = "kd-2"
+parent = "kd-1"
+role = "assistant"
+at = "2026-02-20T08:03:00"
+text = "Du hast dich für den Edelstahl-Wasserkocher mit Temperaturwahl entschieden."
+
+[[sessions.facts]]
+slug = "edelstahl"
+kind = "user_choice"
+subject = "Wasserkocher"
+content = "Entschieden für den Wasserkocher aus Edelstahl mit Temperaturwahl."
+sources = ["kd-2"]
+
+[[sessions.facts]]
+slug = "glas-verworfen"
+kind = "finding"
+status = "rejected"
+subject = "Glaskocher"
+content = "Der Glaskocher wurde verworfen, weil er schnell verkalkt."
+sources = ["kd-2"]
+
+[[sessions]]
+id = "sem-bike-es"
+slug = "bici-ciudad"
+title = "Bicicleta para la ciudad"
+project = "/home/ines"
+
+[[sessions.messages]]
+id = "bi-1"
+role = "user"
+at = "2026-04-02T18:00:00"
+text = "¿Qué bicicleta compro para ir al trabajo?"
+
+[[sessions.messages]]
+id = "bi-2"
+parent = "bi-1"
+role = "assistant"
+at = "2026-04-02T18:07:00"
+text = "Compraste la bicicleta plegable de acero con buje de tres velocidades."
+
+[[sessions.facts]]
+slug = "plegable"
+kind = "user_action"
+subject = "Bicicleta"
+content = "Compré la bicicleta plegable de acero con buje de tres velocidades para ir al trabajo."
+sources = ["bi-2"]
+
+[[sessions.facts]]
+slug = "carbono-descartada"
+kind = "finding"
+status = "rejected"
+subject = "Bicicleta de carbono"
+content = "La bicicleta de carbono se descartó por el precio."
+sources = ["bi-2"]
+
+[[sessions]]
+id = "sem-router-fr"
+slug = "routeur-maison"
+title = "Wi-Fi instable à la maison"
+project = "/home/ines"
+
+[[sessions.messages]]
+id = "ro-1"
+role = "user"
+at = "2026-03-05T21:00:00"
+text = "Le Wi-Fi coupe dans la chambre."
+
+[[sessions.messages]]
+id = "ro-2"
+parent = "ro-1"
+role = "assistant"
+at = "2026-03-05T21:12:00"
+text = "Tu as installé un deuxième point d'accès en maillage dans le couloir."
+
+[[sessions.facts]]
+slug = "maillage"
+kind = "user_action"
+subject = "Réseau sans fil"
+content = "Installé un deuxième point d'accès en maillage dans le couloir pour couvrir la chambre."
+sources = ["ro-2"]
+
+# --- Backups ---------------------------------------------------------------------------------------
+
+[[sessions]]
+id = "sem-backup"
+slug = "photo-archive"
+title = "Keeping the photo library safe"
+project = "/home/ines/code/photos"
+
+[[sessions.messages]]
+id = "ph-1"
+role = "user"
+at = "2026-02-25T11:00:00"
+text = "How do I stop losing pictures if the laptop dies?"
+
+[[sessions.messages]]
+id = "ph-2"
+parent = "ph-1"
+role = "assistant"
+at = "2026-02-25T11:20:00"
+text = "Agreed: restic snapshots every night to the NAS, plus a monthly copy to an offsite drive."
+
+[[sessions.facts]]
+slug = "restic-nightly"
+kind = "decision"
+subject = "Photo copies"
+content = "Restic takes a snapshot of the library to the NAS every night."
+sources = ["ph-2"]
+
+[[sessions.facts]]
+slug = "offsite"
+kind = "decision"
+subject = "Offsite copy"
+content = "Once a month a second drive is updated and kept at a friend's flat."
+sources = ["ph-2"]
+
+# --- Travel ----------------------------------------------------------------------------------------
+
+[[sessions]]
+id = "sem-travel"
+slug = "lisbon-trip"
+title = "Weekend in Lisbon"
+project = "/home/ines"
+
+[[sessions.messages]]
+id = "tr-1"
+role = "user"
+at = "2026-05-08T16:00:00"
+text = "Train or plane to Lisbon for the long weekend?"
+
+[[sessions.messages]]
+id = "tr-2"
+parent = "tr-1"
+role = "assistant"
+at = "2026-05-08T16:09:00"
+text = "You booked the overnight train and a guesthouse in Alfama."
+
+[[sessions.facts]]
+slug = "night-train"
+kind = "user_action"
+subject = "Getting there"
+content = "Booked the overnight train instead of flying."
+sources = ["tr-2"]
+
+[[sessions.facts]]
+slug = "alfama"
+kind = "user_action"
+subject = "Lodging"
+content = "Reserved a small guesthouse in the Alfama district."
+sources = ["tr-2"]
+
+# --- Cases -----------------------------------------------------------------------------------------
+
+[[cases]]
+id = "seating-paraphrase"
+question = "Which seat did I settle on?"
+relevant = ["study-furniture/armchair-order"]
+direct = ["study-furniture/armchair-order"]
+negatives = ["study-furniture/leather-rejected"]
+tags = ["paraphrase"]
+
+[[cases]]
+id = "why-abandon-server-db"
+question = "Why did we abandon the client-server database?"
+relevant = ["notes-storage/postgres-rejected", "notes-storage/sqlite-decision"]
+direct = ["notes-storage/postgres-rejected"]
+tags = ["paraphrase"]
+
+[[cases]]
+id = "app-freezing"
+question = "What made the application unresponsive?"
+relevant = ["editor-freeze/fsync-cause", "editor-freeze/worker-fix"]
+direct = ["editor-freeze/fsync-cause"]
+tags = ["paraphrase"]
+
+[[cases]]
+id = "cut-power-costs"
+question = "How did I reduce what I pay for power?"
+relevant = ["energy-bill/night-tariff", "energy-bill/drying-rack"]
+direct = ["energy-bill/night-tariff", "energy-bill/drying-rack"]
+tags = ["paraphrase"]
+
+[[cases]]
+id = "picture-safety"
+question = "How are my pictures protected against a laptop failure?"
+relevant = ["photo-archive/restic-nightly", "photo-archive/offsite"]
+direct = ["photo-archive/restic-nightly", "photo-archive/offsite"]
+tags = ["paraphrase"]
+
+[[cases]]
+id = "how-travel"
+question = "How did I get to Portugal?"
+relevant = ["lisbon-trip/night-train"]
+direct = ["lisbon-trip/night-train"]
+tags = ["paraphrase"]
+
+[[cases]]
+id = "where-stay"
+question = "Where did I sleep on that city break?"
+relevant = ["lisbon-trip/alfama"]
+direct = ["lisbon-trip/alfama"]
+tags = ["paraphrase"]
+
+[[cases]]
+id = "kettle-english"
+question = "Which kettle material did I choose?"
+relevant = ["kueche-geraete/edelstahl"]
+direct = ["kueche-geraete/edelstahl"]
+negatives = ["kueche-geraete/glas-verworfen"]
+tags = ["cross-language"]
+
+[[cases]]
+id = "commute-bike"
+question = "What bicycle did I buy for commuting?"
+relevant = ["bici-ciudad/plegable"]
+direct = ["bici-ciudad/plegable"]
+negatives = ["bici-ciudad/carbono-descartada"]
+tags = ["cross-language"]
+
+[[cases]]
+id = "wifi-bedroom"
+question = "How did I fix the weak wireless signal in the bedroom?"
+relevant = ["routeur-maison/maillage"]
+direct = ["routeur-maison/maillage"]
+tags = ["cross-language"]
+
+[[cases]]
+id = "silla-spanish"
+question = "¿Qué silla compré para el estudio?"
+relevant = ["study-furniture/armchair-order"]
+direct = ["study-furniture/armchair-order"]
+tags = ["cross-language"]
+
+[[cases]]
+id = "datenbank-german"
+question = "Welche Datenbank nutzt die Notiz-App?"
+relevant = ["notes-storage/sqlite-decision"]
+direct = ["notes-storage/sqlite-decision"]
+negatives = ["notes-storage/postgres-rejected"]
+tags = ["cross-language"]
+
+[[cases]]
+id = "error-code"
+question = "What does E1042 mean?"
+relevant = ["editor-freeze/e1042"]
+direct = ["editor-freeze/e1042"]
+tags = ["identifier"]
+
+[[cases]]
+id = "config-key"
+question = "Which value did max_user_watches get?"
+relevant = ["editor-freeze/e1042"]
+direct = ["editor-freeze/e1042"]
+tags = ["identifier"]
+
+[[cases]]
+id = "journal-mode"
+question = "Did we turn on journal_mode=WAL?"
+relevant = ["notes-storage/wal-mode"]
+direct = ["notes-storage/wal-mode"]
+tags = ["identifier"]
+
+[[cases]]
+id = "restic-word"
+question = "When does restic run?"
+relevant = ["photo-archive/restic-nightly"]
+direct = ["photo-archive/restic-nightly"]
+tags = ["identifier"]
+
+[[cases]]
+id = "purchases-in-april"
+question = "What did I purchase?"
+since = "2026-04-01"
+until = "2026-04-30"
+kinds = ["user_action"]
+relevant = ["bici-ciudad/plegable"]
+direct = ["bici-ciudad/plegable"]
+tags = ["filters"]
+
+[[cases]]
+id = "decisions-in-project"
+question = "What storage did we pick?"
+project = "/home/ines/code/notes"
+kinds = ["decision"]
+relevant = ["notes-storage/sqlite-decision"]
+direct = ["notes-storage/sqlite-decision"]
+tags = ["filters"]
+
+[[cases]]
+id = "posture-cause"
+question = "Where did my aching spine come from?"
+relevant = ["study-furniture/back-pain"]
+direct = ["study-furniture/back-pain"]
+tags = ["paraphrase"]
+
+[[cases]]
+id = "no-car"
+question = "Which car did I lease?"
+answerable = false
+tags = ["unanswerable"]
+
+[[cases]]
+id = "no-dentist"
+question = "When is my next dentist appointment?"
+answerable = false
+tags = ["unanswerable"]
+
+[[cases]]
+id = "no-guitar"
+question = "Which guitar strings did I order?"
+answerable = false
+tags = ["unanswerable"]

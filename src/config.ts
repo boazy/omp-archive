@@ -160,7 +160,7 @@ const template = `# omp-archive settings. Remove the leading # to change a value
 
 # [search.semantic]
 # candidateLimit = 100
-# minSimilarity = 0.80     # default: the model's calibrated floor
+# minSimilarity = 0.74     # default: the model's calibrated floor
 
 # [search.hybrid]
 # keywordWeight = 1.0

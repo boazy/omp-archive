@@ -152,7 +152,7 @@ async function confirm(message: string) {
 
 outputOptions(dated(program.command("ask")
   .summary("Find evidence for a question, with optional model help")
-  .description(`Rank archived facts for a question and, depending on the engine, classify them as direct, supporting, alternative, contradictory or irrelevant. The result is evidence with IDs, dates and sources, not an answer. Filters always limit what is searched and sent. auto returns up to 14 candidates directly, sends up to 100 to one @smol request, judges up to 500 with @judge, and judges only the best-ranked 500 of a larger set unless --deep. A scope of up to 500 facts is evaluated whole. Runs over the cost limit need approval.`)
+  .description("Find evidence with IDs, dates and sources. The auto engine chooses local ranking, a grouped model request or individual judgments. For small archives it can send every fact in scope to your configured models. Use -e direct for local ranking only. Run 'ompa config show' to see the active thresholds and spending limits.")
   .argument("<question>", "The question, in quotes", nonempty)
   .option("--keyword <words>", "Extra search words; commas separate alternatives. Repeat for more.", (value: string, previous: string[] = []) => [...previous, nonempty(value)])
   .addOption(new Option("-e, --engine <engine>", "auto, direct (no model), smol (grouped LLM) or judge (one judgment per fact)").choices(engines))
@@ -323,7 +323,7 @@ outputOptions(fact.command("related")
 
 outputOptions(fact.command("rebuild").usage("(--session <session> | --outdated | --failed | --all) [options]")
   .summary("Extract facts again from archived messages")
-  .description("Run fact extraction again on archived messages, for example after an extraction update. The original OMP sessions are not needed. The configured extraction model receives the archived text. Each session is replaced in one step after its extraction succeeds; a failed session keeps its earlier facts. Facts that describe the same claim keep their IDs. Upgrades never rebuild automatically.")
+  .description("Regenerate facts from archived messages, without the original OMP sessions. The extraction model receives the text and prior claims from the same branch. Matching claims keep their IDs. A failure leaves earlier facts in place. Maintenance never retries a failure or refreshes facts just because the extraction algorithm changed.")
   .addOption(new Option("-s, --session <session>", "Rebuild one session, by slug, ID or unique prefix").argParser(nonempty).conflicts(["outdated", "failed", "all"]))
   .addOption(new Option("--outdated", "Rebuild sessions whose facts are missing or older than the current extraction").conflicts(["failed", "all"]))
   .addOption(new Option("--failed", "Retry sessions whose last extraction failed").conflicts("all"))
@@ -478,7 +478,7 @@ benchmark.command("validate")
 
 outputOptions(benchmark.command("run")
   .summary("Run a benchmark and report retrieval metrics")
-  .description("Run every case and report recall@10, precision@10, mean reciprocal rank, supporting evidence, false positives, unanswerable cases, latency, tokens, cost and cache hits. The direct engine (the default unless the file sets one) never calls a model. Other engines send the benchmark's facts to the configured models and follow the same cost limits as ask. With the cache on, model engines run each case cold and then warm on a temporary cache.")
+  .description("Rank locally by default. Choose a model engine explicitly with -e to measure direct-answer precision and recall as well as retrieval at the file's result limit. One budget covers all cases, scales and cache passes. The file can lower your spending and concurrency limits, never raise them. Model runs use an in-memory cache for cold and warm passes unless disabled. Truncated cases are marked partial. Failed evaluations do not score and cause a nonzero exit.")
   .argument("<file>", "Benchmark TOML file", nonempty)
   .addOption(new Option("-e, --engine <engine>", "Engine for every case").choices(engines))
   .option("--no-cache", "Run each case once without a cache"))
@@ -488,7 +488,7 @@ outputOptions(benchmark.command("run")
     const settings = await loadSettings();
     const text = isText(options);
     const report = await runBenchmark(bench, file, {
-      engine: options.engine, cache: options.cache,
+      engine: options.engine, cache: options.cache, settings,
       progress: text && process.stderr.isTTY ? line => process.stderr.write(`\r\x1b[2K${line}`) : undefined,
       deps: {
         confirm,

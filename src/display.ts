@@ -308,8 +308,9 @@ function renderAsk(r: QueryResults["ask"], width: number) {
       ["Model requests", count(e.requests)],
       ["Models", e.models.length ? e.models.map(inline).join(", ") : "none"],
       ["Tokens", `${count(e.tokens.input)} in, ${count(e.tokens.output)} out`],
-      ["Cost", e.costUsd.reported !== null ? `$${e.costUsd.reported.toFixed(4)} reported`
-        : e.costUsd.estimated !== null ? `about $${e.costUsd.estimated.toFixed(4)} estimated` : "none or unknown"],
+      ["Reported cost", e.costUsd.reported === null ? null : `$${e.costUsd.reported.toFixed(4)}`],
+      ["Estimated cost", e.costUsd.estimated === null ? null : `$${e.costUsd.estimated.toFixed(4)}`],
+      ["Cost unknown", e.costUsd.unreportedRequests ? plural(e.costUsd.unreportedRequests, "request") : null],
       ["Time", `${(e.elapsedMs / 1000).toFixed(2)} s`],
     ], "  "));
   }
@@ -322,19 +323,34 @@ function renderAsk(r: QueryResults["ask"], width: number) {
 
 export function renderBenchmark(report: BenchmarkReport) {
   const pct = (value: number | null) => value === null ? "n/a" : `${Math.round(value * 100)}%`;
-  const header = ["Scale", "Pass", "Cases", "Errors", "Recall@10", "Prec@10", "MRR", "Evidence", "False+", "Unanswerable", "Latency", "Tokens in/out", "Cost", "Cache"];
-  const rows = report.summary.map(s => [s.scale ?? "-", s.pass, String(s.cases), String(s.errors), pct(s.recallAt10), pct(s.precisionAt10),
-    s.mrr.toFixed(2), pct(s.evidence), String(s.falsePositives), pct(s.unanswerableCorrect), `${Math.round(s.latencyMs)} ms`,
-    `${count(s.tokens.input)}/${count(s.tokens.output)}`, s.costUsd === null ? "unknown" : `$${s.costUsd.toFixed(4)}`, String(s.cacheHits)]);
-  const widths = header.map((h, i) => Math.max(h.length, ...rows.map(r => r[i].length)));
-  const line = (cells: string[]) => cells.map((cell, i) => cell.padEnd(widths[i])).join("  ").trimEnd();
-  const lines = [`Benchmark ${inline(report.name)}, engine ${report.engine}`, "", line(header), ...rows.map(line)];
-  const misses = report.cases.filter(c => c.error || (c.recallAt10 !== null && c.recallAt10 < 1) || c.falsePositives || c.unanswerableCorrect === false);
+  const lines = [`Benchmark ${inline(report.name)} · ${report.engine}${report.complete ? "" : " (partial)"}`];
+  for (const s of report.summary) {
+    lines.push("", `${inline(s.scale ?? "Base")} · ${s.pass}`, ...fields([
+      ["Cases", `${s.cases} total, ${s.errors} failed, ${s.truncated} truncated`],
+      ["Candidates", `${s.failedCandidates} failed, ${s.skippedCandidates} skipped`],
+      [`Retrieval @${report.k}`, `recall ${pct(s.recallAtK)}, precision ${pct(s.precisionAtK)}, MRR ${s.mrr?.toFixed(3) ?? "n/a"}`],
+      ["Sources covered", pct(s.evidence)],
+      ["Direct answers", `recall ${pct(s.directRecall)}, precision ${pct(s.directPrecision)}`],
+      ["Unanswerable", `${pct(s.unanswerableCorrect)} (${plural(s.unanswerableCases, "scored case")})`],
+      ["False positives", s.errors === s.cases ? "n/a" : count(s.falsePositives)],
+      ["Mean time", s.latencyMs === null ? "n/a" : `${Math.round(s.latencyMs)} ms`],
+      ["Usage", `${plural(s.requests, "request")}, ${count(s.cacheHits)} cached, ${count(s.tokens.input)} tokens in, ${count(s.tokens.output)} out`],
+      ["Reported cost", `$${s.cost.reportedUsd.toFixed(4)}`],
+      ["Unreported", s.cost.unreportedRequests ? plural(s.cost.unreportedRequests, "request") : null],
+      ["Estimated cost", s.cost.estimatedUsd ? `$${s.cost.estimatedUsd.toFixed(4)} for cases with missing charges` : null],
+      ["No estimate", s.cost.unknownCases ? plural(s.cost.unknownCases, "case") : null],
+    ], "  "));
+  }
+  const misses = report.cases.filter(c => !c.complete || c.error || (c.recallAtK ?? 1) < 1 ||
+    (c.directRecall ?? 1) < 1 || (c.directPrecision ?? 1) < 1 || c.falsePositives || c.unanswerableCorrect === false);
   if (misses.length) {
     lines.push("", "Cases to inspect");
     for (const c of misses) {
-      const notes = [c.error && `error: ${c.error}`, c.recallAt10 !== null && c.recallAt10 < 1 && `recall ${pct(c.recallAt10)}`,
-        c.falsePositives && `${c.falsePositives} false positive${c.falsePositives === 1 ? "" : "s"}`,
+      const notes = [c.error && `error: ${inline(c.error)}`, c.skipped && `${c.skipped} skipped`,
+        (c.recallAtK ?? 1) < 1 && `recall ${pct(c.recallAtK)}`,
+        (c.directRecall ?? 1) < 1 && `direct recall ${pct(c.directRecall)}`,
+        (c.directPrecision ?? 1) < 1 && `direct precision ${pct(c.directPrecision)}`,
+        c.falsePositives && plural(c.falsePositives, "false positive"),
         c.unanswerableCorrect === false && "answered an unanswerable case"].filter(Boolean).join(", ");
       lines.push(`  ${inline(c.id)}${c.scale ? ` [${inline(c.scale)}]` : ""} (${c.pass}): ${notes}`);
     }
@@ -417,7 +433,7 @@ function renderCoverage(c: QueryResults["coverage"], width: number) {
 function header(view: SessionView, width: number) {
   const models = view.extraction_models.map(inline).join(", ") || "an unknown model";
   const extraction = { none: "not extracted", complete: `extracted by ${models}`, failed: "extraction failed",
-    outdated: `extracted by ${models} from an earlier version of the session` }[view.extraction_status];
+    outdated: `extracted by ${models} before the session or extraction method changed` }[view.extraction_status];
   const lines = [...paragraph(view.title, width), ...fields([
     ["Session", `${inline(view.slug)}  ${inline(view.id)}`],
     ["Project", inline(view.project)],

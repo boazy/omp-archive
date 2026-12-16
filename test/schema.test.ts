@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { initializeSchema, SCHEMA_VERSION, SchemaError } from "../src/schema";
+import { Store } from "../src/store";
 
 const version = (db: Database) => db.query<{ user_version: number }, []>("PRAGMA user_version").get()!.user_version;
 
@@ -20,6 +21,32 @@ test("a new database gets the current format with its fact counter and search tr
   initializeSchema(db);
   expect(db.query("SELECT count(*) n FROM facts").get()).toEqual({ n: 1 });
   db.close();
+});
+
+test("independent archives with the same first session have distinct identities, stable on reopen", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ompa-identity-"));
+  try {
+    const ids = ["one", "two"].map(name => {
+      const file = join(dir, name);
+      const db = new Database(file);
+      initializeSchema(db);
+      db.run("INSERT INTO sessions(id,slug,slug_reversed,project,title,created,modified,archived,preservation_version,extraction_status) VALUES('s','lamp-light','thgil-pmal','/p','t',1,1,1,1,'none')");
+      if (name === "two") db.run("DROP TABLE archive_identity");
+      db.close();
+      const before = readFileSync(file);
+      const reader = new Store(file, true);
+      if (name === "two") expect(reader.identity()).toBeNull();
+      expect(readFileSync(file).equals(before)).toBe(true);
+      reader.ensureIdentity();
+      const id = reader.identity();
+      reader.close();
+      expect(id).toMatch(/^[0-9a-f]{32}$/);
+      const reopened = new Store(file, true);
+      try { expect(reopened.identity()).toBe(id); } finally { reopened.close(); }
+      return id;
+    });
+    expect(ids[0]).not.toBe(ids[1]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("obsolete, newer and foreign databases are rejected and left byte for byte unchanged", () => {

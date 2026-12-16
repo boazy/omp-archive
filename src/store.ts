@@ -1,5 +1,4 @@
 import { Database } from "bun:sqlite";
-import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { EntryId, type Conversation, type Message, type ModelId, SessionId } from "./domain";
@@ -8,7 +7,7 @@ import { FactId, factSlug, type FactSlug, type SessionSlug, titleSlugs } from ".
 import type { SavedMessage } from "./preserve";
 import type { DateRange } from "./dates";
 import { type Concept, matchConcepts, type Params, rankingExpression, Where } from "./query";
-import { initializeSchema, pickSessionSlug, reverse, SCHEMA_VERSION, SchemaError, uniqueSlug } from "./schema";
+import { archiveIdentitySql, initializeSchema, pickSessionSlug, reverse, SCHEMA_VERSION, SchemaError, uniqueSlug } from "./schema";
 
 // These ordinal values are part of the file format. Append new levels, never reorder them.
 const efforts = ["off", "minimal", "low", "medium", "high", "xhigh", "max", "persistent"] as const;
@@ -626,13 +625,25 @@ export class Store {
       WHERE ${where} ORDER BY coalesce(r.score,0)*${factWeight}, f.timestamp DESC LIMIT ?`, list, where, filters.limit).map(toFact);
   }
 
-  /**
-   * A stable identity for this archive, derived from its first session. Sessions are never deleted,
-   * so the identity survives updates and copies but differs for an unrelated archive. Null when empty.
-   */
+  /** A database created by an earlier schema-3 release has no semantic identity until its first sync. */
   identity(): string | null {
-    const row = this.db.query<{ id: string }, []>("SELECT id FROM sessions ORDER BY rowid LIMIT 1").get();
-    return row ? createHash("sha256").update(`ompa-archive\0${row.id}`).digest("hex").slice(0, 32) : null;
+    if (!this.db.query("SELECT 1 FROM sessions LIMIT 1").get()) return null;
+    if (!this.db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='archive_identity'").get()) return null;
+    return this.db.query<{ value: string }, []>("SELECT value FROM archive_identity WHERE singleton=1").get()?.value ?? null;
+  }
+
+  /** Actual sync only. Never create metadata during a preview, search or status check. */
+  ensureIdentity() {
+    if (this.identity() || !this.db.query("SELECT 1 FROM sessions LIMIT 1").get()) return;
+    const db = new Database(this.db.filename, { readwrite: true, create: false });
+    try {
+      db.exec("PRAGMA busy_timeout=5000");
+      db.transaction(() => {
+        if (db.query("PRAGMA user_version").values()[0][0] !== SCHEMA_VERSION) throw new SchemaError("Archive changed during sync");
+        db.exec(archiveIdentitySql);
+      }).immediate();
+    } finally { db.close(); }
+    if (!this.identity()) throw new SchemaError("Archive replaced while assigning its identity. Run embedding sync again.");
   }
 
   /** Text of every current fact, for the semantic index. IDs and structured fields are left out. */

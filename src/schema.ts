@@ -5,6 +5,13 @@ import type { SessionId } from "./domain";
 /** The archive format this version reads and writes. Archives in any other format are rejected, never converted. */
 export const SCHEMA_VERSION = 3;
 
+// Optional metadata for databases created before the semantic index. Never derive it from a session.
+export const archiveIdentitySql = `
+CREATE TABLE IF NOT EXISTS archive_identity (
+  singleton INTEGER PRIMARY KEY CHECK(singleton=1), value TEXT NOT NULL
+);
+INSERT OR IGNORE INTO archive_identity VALUES(1,lower(hex(randomblob(16))));`;
+
 /**
  * The current format. Sessions are updated in place, so their slug and their facts' public numbers
  * survive a new import. The `fact` counter only grows, so a retired fact's number is never reused.
@@ -129,6 +136,7 @@ export function initializeSchema(db: Database) {
       throw new SchemaError("This file already holds a database that is not an ompa archive, so it was left unchanged.");
     }
     db.exec(schema);
+    db.exec(archiveIdentitySql);
     db.exec(`PRAGMA user_version=${SCHEMA_VERSION}`);
   }).immediate();
 }

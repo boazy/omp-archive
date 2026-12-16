@@ -371,6 +371,7 @@ function renderEmbeddingStatus(s: EmbeddingStatusView, width: number) {
     "", "Index",
     ...fields([
       ["Location", inline(i.directory)],
+      ["Index problem", i.problem ? inline(i.problem) : null],
       ["Generation", g ? `${g.id}, ${g.precision} vectors, ${count(g.rows)} rows, built ${date(g.created)}` : "none"],
       ["Matches", i.matches ? (i.matches.profile && i.matches.archive ? "this archive and model"
         : !i.matches.archive ? "another archive: rebuild it" : "another model or setting: rebuild it") : null],

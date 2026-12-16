@@ -5,6 +5,7 @@
 import { decodeRequest, encodeVectors } from "../../src/embed-protocol";
 import { fakeEmbed } from "./fake-embed";
 
+const failText = process.env.OMPA_TEST_FAIL_TEXT ?? "FAIL-ITEM";
 const send = (reply: unknown) => process.stdout.write(`${JSON.stringify(reply)}\n`);
 send({ type: "ready", threads: 1 });
 let buffer = "";
@@ -15,7 +16,7 @@ for await (const chunk of Bun.stdin.stream()) {
     const request = decodeRequest(buffer.slice(0, n));
     buffer = buffer.slice(n + 1);
     if (request.texts.some(t => t.includes("CRASH-WORKER"))) process.exit(3);
-    if (request.texts.some(t => t.includes("FAIL-ITEM"))) { send({ type: "error", id: request.id, error: "synthetic failure" }); continue; }
+    if (request.texts.some(t => t.includes(failText))) { send({ type: "error", id: request.id, error: "synthetic failure" }); continue; }
     const vectors = request.texts.map(t => fakeEmbed(request.kind, t));
     send({ type: "vectors", id: request.id, chunks: vectors.map(v => v.length / 384), data: encodeVectors(vectors) });
   }

@@ -8,7 +8,7 @@ import { contextIncludes, editSettings, engines, loadSettings, paths, precisions
 import { configuredProfile, modelReady, openEmbedder, unavailableReason } from "./embed-client";
 import { installModel, installState, ModelName, models, profileHash, removeModel, verifyModel } from "./embed-model";
 import { searchFacts, searchSessions } from "./semantic";
-import { clearIndex, indexStatus, pruneIndex, syncIndex, verifyIndex } from "./semantic-index";
+import { clearIndex, IndexIncomplete, indexStatus, pruneIndex, syncIndex, verifyIndex } from "./semantic-index";
 import { BenchmarkArchive, checkReferences, loadBenchmark, runBenchmark } from "./benchmark";
 import { dateRange, parseDay } from "./dates";
 import { type EmbeddingStatusView, renderBenchmark, renderQuery, type QueryCommand, type QueryResults } from "./display";
@@ -479,13 +479,14 @@ outputOptions(embedding.command("status")
       const model = installState(name, quantization);
       const ready = modelReady(settings);
       const next: string[] = [];
-      if (!ready) next.push(`Run '${NAME} embedding model install' to download ${name} (${quantization}) once.`);
+      if (!ready) next.push(model.problem ?? `Run '${NAME} embedding model install' to download ${name} (${quantization}) once.`);
       if (!settings.embedding.enabled) next.push("Set enabled = true under [embedding] in config.toml to use semantic retrieval.");
-      if (settings.embedding.enabled && ready && !store) next.push(`Import sessions first with '${NAME} source import'.`);
+      if (index.problem) next.push(`Run '${NAME} embedding verify' to diagnose the index, then '${NAME} embedding rebuild'.`);
+      else if (settings.embedding.enabled && ready && !store) next.push(`Import sessions first with '${NAME} source import'.`);
       else if (settings.embedding.enabled && ready && (!index.generation || index.pending || index.matches?.profile === false || index.matches?.archive === false)) {
         next.push(index.matches && (!index.matches.profile || !index.matches.archive) ? `Run '${NAME} embedding rebuild'.` : `Run '${NAME} embedding sync' to index pending documents.`);
       }
-      if (index.failures.count) next.push(`Some documents could not be embedded; keyword search still finds them. '${NAME} embedding sync' retries them.`);
+      if (index.failures.count) next.push(`Run '${NAME} embedding sync' to retry missing documents. For a failed precision upgrade, repeat 'embedding rebuild' with the same --precision.`);
       const view: EmbeddingStatusView = { enabled: settings.embedding.enabled, model, profile: profileHash(configuredProfile(settings)), index, next };
       print("embeddingStatus", view, options);
     } finally { store?.close(); }
@@ -532,6 +533,11 @@ for (const rebuild of [false, true]) {
         if (result.failed) {
           console.log(`${result.failed} texts could not be embedded and were left out; keyword search still finds them. Run '${NAME} embedding status' for details.`);
         }
+      } catch (error) {
+        endProgress(text);
+        if (text || !(error instanceof IndexIncomplete)) throw error;
+        process.exitCode = 1;
+        console.log(JSON.stringify({ ...error.result, error: error.message }, null, 2));
       } finally {
         store.close();
       }
@@ -545,12 +551,13 @@ embedding.command("verify")
   .action(async () => {
     const settings = await loadSettings();
     const { name, quantization } = settings.embedding.model;
-    const index = verifyIndex();
-    const model = installState(name, quantization).installed ? await verifyModel(name, quantization) : [];
+    const index = verifyIndex(settings);
+    const state = installState(name, quantization);
+    const model = state.problem ? [state.problem] : state.installed ? await verifyModel(name, quantization) : [];
     const problems = [...index.problems, ...model.map(p => `Model: ${p}`)];
     if (problems.length) throw new Error(problems.join("\n"));
     console.log([index.checked ? "The semantic index is intact." : "There is no semantic index.",
-      installState(name, quantization).installed ? `The ${name} model (${quantization}) matches its pinned digests.` : `The ${name} model (${quantization}) is not installed.`].join("\n"));
+      state.installed ? `The ${name} model (${quantization}) matches its pinned digests.` : `The ${name} model (${quantization}) is not installed.`].join("\n"));
   });
 
 embedding.command("prune")
@@ -559,13 +566,16 @@ embedding.command("prune")
   .addHelpText("after", examples("embedding prune"))
   .action(async () => {
     const settings = await loadSettings();
-    const r = pruneIndex(settings, settings.search.cache.maxAgeDays);
-    console.log(`Removed ${r.generations} old generations, ${r.files} leftover files, ${r.pending + r.failures} records for other models and ${r.queries} cached queries.`);
+    const store = existsSync(paths().database) ? openArchive() : undefined;
+    try {
+      const r = pruneIndex(settings, settings.search.cache.maxAgeDays, store);
+      console.log(`Removed ${r.generations} old generations, ${r.files} leftover files, ${r.pending + r.failures} obsolete records and ${r.queries} cached queries.`);
+    } finally { store?.close(); }
   });
 
 embedding.command("clear")
   .summary("Delete the semantic index")
-  .description("Delete the index directory. Models, settings and the archive stay; 'embedding sync' rebuilds the index.")
+  .description("Remove the semantic index without touching other files or active readers. Run 'embedding sync' to rebuild it.")
   .addHelpText("after", examples("embedding clear"))
   .action(() => console.log(clearIndex() ? "Semantic index deleted." : "There is no semantic index."));
 

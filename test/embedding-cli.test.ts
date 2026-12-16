@@ -97,12 +97,21 @@ test("status, dry run, sync, semantic and hybrid search, verify, prune and clear
   expect(ok("ask", "Which seat was bought?", "-e", "direct", "-R", "hybrid", "--explain", "--text")).toContain("Retrieval");
 
   expect(ok("embedding", "verify")).toContain("intact");
+  env.OMPA_TEST_FAIL_TEXT = "Nightly backups";
+  try {
+    const upgrade = run("embedding", "rebuild", "--precision", "fp16", "-j");
+    expect(upgrade.code).toBe(1);
+    expect(JSON.parse(upgrade.out)).toMatchObject({ failed: 1, generation: 1, error: expect.stringContaining("rebuild --precision fp16") });
+    expect(json<Status>("embedding", "status").index.generation!.precision).toBe("int8");
+  } finally {
+    delete env.OMPA_TEST_FAIL_TEXT;
+  }
   ok("embedding", "rebuild", "--precision", "fp16");
   expect(json<Status>("embedding", "status").index.generation!.precision).toBe("fp16");
   ok("embedding", "prune");
   expect(readdirSync(join(home, "cache/omp-archive/embeddings")).filter(f => f.endsWith(".vec"))).toEqual(["gen-000002.vec"]);
   expect(ok("embedding", "clear")).toContain("deleted");
-  expect(existsSync(join(home, "cache/omp-archive/embeddings"))).toBe(false);
+  expect(json<Status>("embedding", "status").index.generation).toBeNull();
 }, 60_000);
 
 test("explicit semantic retrieval explains what is missing; auto falls back to keywords and says why", () => {
@@ -153,6 +162,18 @@ test("a document that cannot be embedded fails sync and rebuild in JSON, quiet a
   // The other documents are still published and searchable.
   expect(json<Status>("embedding", "status").index.coverage!.facts).toEqual({ indexed: 2, total: 3 });
 }, 60_000);
+
+test("a broken install record fails verification instead of looking uninstalled", () => {
+  const { install } = json<{ install: { directory: string } }>("embedding", "model", "info");
+  mkdirSync(install.directory, { recursive: true });
+  const record = join(install.directory, "manifest-int8.json");
+  writeFileSync(record, "broken");
+  try {
+    const verification = run("embedding", "verify");
+    expect(verification.code).toBe(1);
+    expect(verification.err).toContain("install record is damaged");
+  } finally { rmSync(record); }
+});
 
 test("help lists the embedding commands and model management without loading anything", () => {
   const help = ok("embedding");

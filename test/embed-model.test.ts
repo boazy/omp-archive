@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { installModel, installState, modelDir, models, profileHash, profileOf, removeModel } from "../src/embed-model";
@@ -52,6 +52,19 @@ test("an oversized or truncated download is rejected without leaving scratch fil
   expect(readdirSync(modelDir("multilingual-e5-small")).some(f => f.includes(".partial-"))).toBe(false);
   expect(removeModel("multilingual-e5-small", "int8")).toBe(false);
   expect(existsSync(join(home, "omp-archive", "models", "multilingual-e5-small"))).toBe(false);
+});
+
+test("a missing install record with weights present is damage; removing the model preserves unrelated files", () => {
+  const name = "multilingual-e5-small";
+  const dir = modelDir(name);
+  mkdirSync(join(dir, "onnx"), { recursive: true });
+  const note = join(dir, "onnx", "user.partial-notes");
+  writeFileSync(note, "kept");
+  writeFileSync(join(dir, models[name].weights.int8.file), "incomplete");
+  expect(installState(name, "int8").problem).toContain("missing");
+  expect(removeModel(name, "int8")).toBe(true);
+  expect(existsSync(note)).toBe(true);
+  expect(installState(name, "int8").problem).toBeUndefined();
 });
 
 test("profiles separate weight variants and pin every artifact", () => {

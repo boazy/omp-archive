@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeSync } from "node:fs";
-import { join } from "node:path";
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, writeSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { z } from "zod";
 import { embeddingModels, paths, weightVariants } from "./config";
 
@@ -156,15 +156,22 @@ export function installState(name: ModelName, weights: WeightVariant): InstallSt
   const directory = modelDir(name);
   const state: InstallState = { model: name, weights, installed: false, directory, bytes: 0 };
   const file = manifestPath(name, weights);
-  if (!existsSync(file)) return state;
+  if (!existsSync(file)) {
+    return existsSync(join(directory, models[name].weights[weights].file))
+      ? { ...state, problem: "The install record is missing. Run 'ompa embedding model install' again." }
+      : state;
+  }
   let manifest: Manifest;
   try { manifest = Manifest.parse(JSON.parse(readFileSync(file, "utf8"))); } catch {
     return { ...state, problem: "The install record is damaged. Run 'ompa embedding model install' again." };
   }
+  if (manifest.model !== name || manifest.weights !== weights || manifest.revision !== models[name].revision) {
+    return { ...state, problem: "The install record names a different model. Run 'ompa embedding model install' again." };
+  }
   for (const a of artifactsOf(name, weights)) {
     const path = join(directory, a.file);
     const size = existsSync(path) ? statSync(path).size : -1;
-    if (size !== a.size || manifest.files[a.file]?.sha256 !== a.sha256) {
+    if (size !== a.size || manifest.files[a.file]?.sha256 !== a.sha256 || manifest.files[a.file]?.size !== a.size) {
       return { ...state, problem: `${a.file} is missing or changed. Run 'ompa embedding model install' again.` };
     }
     state.bytes += size;
@@ -201,9 +208,17 @@ export async function installModel(name: ModelName, weights: WeightVariant, prog
   const spec = models[name];
   const directory = modelDir(name);
   mkdirSync(join(directory, "onnx"), { recursive: true, mode: 0o700 });
-  // Leftovers from an interrupted install are never trusted.
-  for (const dir of [directory, join(directory, "onnx")]) {
-    for (const entry of readdirSync(dir)) if (entry.includes(".partial-")) rmSync(join(dir, entry), { force: true });
+  // Only clean our own abandoned download files, not another install or a user's files.
+  for (const file of [...artifactsOf(name, weights).map(a => join(directory, a.file)), manifestPath(name, weights)]) {
+    const dir = dirname(file);
+    const prefix = `${basename(file)}.partial-`;
+    for (const entry of readdirSync(dir)) {
+      if (!entry.startsWith(prefix) || !/^[1-9]\d*$/.test(entry.slice(prefix.length))) continue;
+      try { process.kill(Number(entry.slice(prefix.length)), 0); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ESRCH") rmSync(join(dir, entry), { force: true });
+      }
+    }
   }
   const files: Manifest["files"] = {};
   for (const a of artifactsOf(name, weights)) {
@@ -274,11 +289,16 @@ export function removeModel(name: ModelName, weights: WeightVariant): boolean {
   const had = existsSync(manifestPath(name, weights)) || existsSync(join(directory, models[name].weights[weights].file));
   rmSync(manifestPath(name, weights), { force: true });
   rmSync(join(directory, models[name].weights[weights].file), { force: true });
-  const others = weightVariants.filter(w => w !== weights && existsSync(manifestPath(name, w)));
-  if (!others.length) {
-    rmSync(directory, { recursive: true, force: true });
-    const parent = join(modelsRoot(), name);
-    if (existsSync(parent) && !readdirSync(parent).length) rmSync(parent, { recursive: true, force: true });
+  const others = weightVariants.some(w => w !== weights &&
+    (existsSync(manifestPath(name, w)) || existsSync(join(directory, models[name].weights[w].file))));
+  if (!others) {
+    for (const artifact of models[name].common) rmSync(join(directory, artifact.file), { force: true });
+    for (const dir of [join(directory, "onnx"), directory, join(modelsRoot(), name)]) {
+      try { rmdirSync(dir); }
+      catch (error) {
+        if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+      }
+    }
   }
   return had;
 }

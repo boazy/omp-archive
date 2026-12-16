@@ -5,6 +5,8 @@ import { EntryId, type Conversation, type Message, type ModelId, SessionId } fro
 import { promptVersion, type Fact, type Knowledge } from "./extract";
 import { FactId, factSlug, type FactSlug, type SessionSlug, titleSlugs } from "./ids";
 import type { SavedMessage } from "./preserve";
+import type { DateRange } from "./dates";
+import { type Concept, matchConcepts, type Params, rankingExpression, Where } from "./query";
 import { migrate, needsMigration, pickSessionSlug, reverse, SchemaError, uniqueSlug } from "./schema";
 
 // These ordinal values are part of the file format. Append new levels, never reorder them.
@@ -12,7 +14,7 @@ const efforts = ["off", "minimal", "low", "medium", "high", "xhigh", "max", "per
 /** Bump when the way messages are converted or preserved changes. Facts are versioned separately. */
 export const preservationVersion = 1;
 
-export interface Filters {
+export interface Filters extends DateRange {
   project?: string;
   tag?: string;
   limit: number;
@@ -23,9 +25,16 @@ export interface SessionFilters extends Filters {
   id?: string;
 }
 
+export interface MessageFilters extends Filters {
+  session?: SessionId;
+  role?: Message["role"];
+}
+
 export interface FactFilters extends Filters {
   session?: SessionId;
   subject?: string;
+  kinds?: string[];
+  statuses?: string[];
 }
 
 export interface Stats {
@@ -111,15 +120,34 @@ export interface SessionView {
   messages: ArchivedMessage[];
 }
 
-type Params = (string | number | null)[];
 type MessageRow = Omit<ArchivedMessage, "effort"> & { effort: number | null };
 type FactRow = Omit<FactRecord, "id" | "sources"> & { public: number; sources: string };
 
-// Every word must match. Quoting keeps punctuation and FTS operators literal.
-const all = (words: string[]) => words.map(word => `"${word.replaceAll('"', '""')}"`).join(" AND ");
+function sessionScope(where: Where, filters: Filters) {
+  if (filters.project !== undefined) where.add("s.project=?", filters.project);
+  if (filters.tag !== undefined) where.add("EXISTS(SELECT 1 FROM session_tags WHERE session=s.id AND tag=?)", filters.tag.toLowerCase());
+  return where;
+}
 
-const filterSql = `(?1 IS NULL OR s.project=?1) AND
-  (?2 IS NULL OR EXISTS(SELECT 1 FROM session_tags WHERE session=s.id AND tag=?2))`;
+function timeScope(where: Where, column: string, { since, until }: DateRange) {
+  if (since !== undefined) where.add(`${column}>=?`, since);
+  if (until !== undefined) where.add(`${column}<=?`, until);
+  return where;
+}
+
+/** Sessions with any archived message in the range. */
+function activityScope(where: Where, range: DateRange) {
+  if (range.since === undefined && range.until === undefined) return where;
+  const inner = timeScope(new Where(), "m.timestamp", range);
+  return where.add(`EXISTS(SELECT 1 FROM messages m WHERE m.session=s.id AND ${inner})`, ...inner.params);
+}
+
+// Ranking prefers settled outcomes but keeps alternatives, rejected and superseded facts in the list.
+const factWeight = `(CASE f.kind WHEN 'decision' THEN 1.5 WHEN 'user_choice' THEN 1.5 WHEN 'user_action' THEN 1.5
+  WHEN 'preference' THEN 1.3 WHEN 'finding' THEN 1.3 WHEN 'solution' THEN 1.1 WHEN 'constraint' THEN 1.1
+  WHEN 'question' THEN 0.8 ELSE 1.0 END) * (CASE f.status WHEN 'confirmed' THEN 1.2 WHEN 'rejected' THEN 0.7
+  WHEN 'superseded' THEN 0.7 ELSE 1.0 END)`;
+const factText = "f.subject||' '||f.content||' '||coalesce(f.reason,'')";
 
 const messageColumns = (body: string) => `m.entry,m.parent,m.timestamp,m.role,m.advisor,m.severity,m.label,
   models.name model,m.effort,m.preservation,m.original_bytes,shortener.name shortened_by,${body} text
@@ -362,39 +390,62 @@ export class Store {
     return rows[0].id;
   }
 
-  /** Recently active sessions first. */
+  /** Recently active sessions first. With dates, only sessions with messages in the range. */
   sessions(filters: SessionFilters): SessionListing[] {
-    const pattern = filters.id === undefined ? { sql: "1", params: [] } : slugPattern(filters.id);
+    const where = activityScope(sessionScope(new Where(), filters), filters);
+    if (filters.id !== undefined) slugPattern(where, filters.id);
     return this.db.query<SessionListing, Params>(`SELECT s.id,s.slug,s.title,s.project,s.modified,s.summary
-      FROM sessions s WHERE ${filterSql} AND ${pattern.sql} ORDER BY s.modified DESC LIMIT ?3`)
-      .all(filters.project ?? null, filters.tag?.toLowerCase() ?? null, filters.limit, ...pattern.params);
+      FROM sessions s WHERE ${where} ORDER BY s.modified DESC LIMIT ?`).all(...where.params, filters.limit);
   }
 
-  searchSessions(words: string[], filters: Filters): SearchHit[] {
-    return this.db.query<SearchHit, Params>(`SELECT s.id,s.slug,s.project,s.title,NULL entry,NULL role,
-      snippet(session_index,-1,'[',']','…',28) snippet,bm25(session_index,5,3,1) score
-      FROM session_index JOIN sessions s ON s.rowid=session_index.rowid WHERE ${filterSql} AND session_index MATCH ?4
-      ORDER BY score LIMIT ?3`).all(filters.project ?? null, filters.tag?.toLowerCase() ?? null, filters.limit, all(words));
+  /** Sessions whose title, summary or tags match, best first. */
+  searchSessions(list: Concept[], filters: Filters): SearchHit[] {
+    const where = activityScope(sessionScope(new Where(), filters), filters);
+    matchConcepts(where, list, "session_index", "s.rowid", "s.title||' '||coalesce(s.summary,'')");
+    return this.ranked<SearchHit>(`SELECT s.id,s.slug,s.project,s.title,NULL entry,NULL role,
+      coalesce(r.snippet,substr(s.title,1,120)) snippet,coalesce(r.score,0) score FROM sessions s
+      LEFT JOIN (SELECT rowid,snippet(session_index,-1,'[',']','…',28) snippet,bm25(session_index,5,3,1) score
+        FROM session_index WHERE session_index MATCH ?) r ON r.rowid=s.rowid
+      WHERE ${where} ORDER BY score, s.modified DESC LIMIT ?`, list, where, filters.limit);
   }
 
-  searchMessages(words: string[], filters: Filters & { session?: SessionId; role?: Message["role"] }): SearchHit[] {
-    return this.db.query<SearchHit, Params>(`SELECT s.id,s.slug,s.project,s.title,m.entry,m.role,
-      snippet(message_index,0,'[',']','…',28) snippet, message_index.rank score
-      FROM message_index JOIN messages m ON m.id=message_index.rowid JOIN sessions s ON s.id=m.session
-      WHERE ${filterSql} AND message_index MATCH ?4 AND (?5 IS NULL OR s.id=?5) AND (?6 IS NULL OR m.role=?6)
-      ORDER BY score LIMIT ?3`).all(filters.project ?? null, filters.tag?.toLowerCase() ?? null, filters.limit,
-      all(words), filters.session ?? null, filters.role ?? null);
+  /** Messages whose text matches, best first. */
+  searchMessages(list: Concept[], filters: MessageFilters): SearchHit[] {
+    const where = timeScope(sessionScope(new Where(), filters), "m.timestamp", filters);
+    if (filters.session !== undefined) where.add("m.session=?", filters.session);
+    if (filters.role !== undefined) where.add("m.role=?", filters.role);
+    matchConcepts(where, list, "message_index", "m.id", "m.body");
+    return this.ranked<SearchHit>(`SELECT s.id,s.slug,s.project,s.title,m.entry,m.role,
+      coalesce(r.snippet,substr(m.body,1,160)) snippet,coalesce(r.score,0) score
+      FROM messages m JOIN sessions s ON s.id=m.session
+      LEFT JOIN (SELECT rowid,snippet(message_index,0,'[',']','…',28) snippet,rank score
+        FROM message_index WHERE message_index MATCH ?) r ON r.rowid=m.id
+      WHERE ${where} ORDER BY score, m.timestamp DESC LIMIT ?`, list, where, filters.limit);
   }
 
-  /** Current facts containing every word in their subject, content or reason, newest evidence first. */
-  facts(words: string[], filters: FactFilters): FactRecord[] {
-    const match = words.length ? "AND f.id IN (SELECT rowid FROM fact_index WHERE fact_index MATCH ?6)" : "";
-    return this.db.query<FactRow, Params>(`SELECT ${factColumns()}
-      WHERE f.retired IS NULL AND ${filterSql} AND (?4 IS NULL OR instr(lower(f.subject),lower(?4))>0)
-      AND (?5 IS NULL OR s.id=?5) ${match} ORDER BY f.timestamp DESC LIMIT ?3`)
-      .all(filters.project ?? null, filters.tag?.toLowerCase() ?? null, filters.limit, filters.subject ?? null,
-        filters.session ?? null, ...(words.length ? [all(words)] : []))
-      .map(toFact);
+  /**
+   * Current facts. Without search words, newest evidence first. With words, best match first: subject,
+   * content and reason weigh 5, 3 and 1, and settled kinds and statuses rank higher.
+   */
+  facts(list: Concept[], filters: FactFilters): FactRecord[] {
+    const where = timeScope(sessionScope(new Where().add("f.retired IS NULL"), filters), "f.timestamp", filters);
+    if (filters.session !== undefined) where.add("f.session=?", filters.session);
+    if (filters.subject !== undefined) where.add("instr(lower(f.subject),lower(?))>0", filters.subject);
+    if (filters.kinds?.length) where.add("f.kind IN (SELECT value FROM json_each(?))", JSON.stringify(filters.kinds));
+    if (filters.statuses?.length) where.add("f.status IN (SELECT value FROM json_each(?))", JSON.stringify(filters.statuses));
+    if (!list.length) {
+      return this.db.query<FactRow, Params>(`SELECT ${factColumns()} WHERE ${where} ORDER BY f.timestamp DESC LIMIT ?`)
+        .all(...where.params, filters.limit).map(toFact);
+    }
+    matchConcepts(where, list, "fact_index", "f.id", factText);
+    return this.ranked<FactRow>(`SELECT ${factColumns()} LEFT JOIN (SELECT rowid,bm25(fact_index,5,3,1) score
+        FROM fact_index WHERE fact_index MATCH ?) r ON r.rowid=f.id
+      WHERE ${where} ORDER BY coalesce(r.score,0)*${factWeight}, f.timestamp DESC LIMIT ?`, list, where, filters.limit).map(toFact);
+  }
+
+  /** Runs a query whose first parameter is the ranking expression; substring-only searches rank by time. */
+  private ranked<T>(sql: string, list: Concept[], where: Where, limit: number): T[] {
+    return this.db.query<T, Params>(sql).all(rankingExpression(list) ?? '""', ...where.params, limit);
   }
 
   /** A fact by its short ID (`4f4`) or `SESSION/FACT-SLUG`, including retired facts. */
@@ -449,20 +500,18 @@ export class Store {
  * SQL for a session slug pattern. `*` matches any text. Without `*`, the pattern is a prefix of the slug
  * or the OMP ID. Prefix, suffix and whole-word parts narrow the search through indexes first.
  */
-function slugPattern(text: string): { sql: string; params: string[] } {
+function slugPattern(where: Where, text: string) {
   const pattern = text.toLowerCase();
   if (!/^[a-z0-9*-]+$/.test(pattern)) throw new Error("Use lowercase letters, digits, hyphens and * in --id patterns.");
-  if (!pattern.includes("*")) return { sql: "(s.slug GLOB ?4||'*' OR s.id GLOB ?4||'*')", params: [pattern] };
+  if (!pattern.includes("*")) return where.add("(s.slug GLOB ?||'*' OR s.id GLOB ?||'*')", pattern, pattern);
   const parts = pattern.split("*");
   const suffix = parts.at(-1)!;
-  const sql = ["s.slug GLOB ?4"];
-  const params = [pattern];
-  if (suffix) { sql.push(`s.slug_reversed GLOB ?${params.length + 4}||'*'`); params.push(reverse(suffix)); }
+  where.add("s.slug GLOB ?", pattern);
+  if (suffix) where.add("s.slug_reversed GLOB ?||'*'", reverse(suffix));
   for (const word of parts.slice(1, -1).flatMap(part => part.split("-")).filter(Boolean)) {
-    sql.push(`EXISTS(SELECT 1 FROM session_slug_words w WHERE w.session=s.id AND w.word GLOB ?${params.length + 4}||'*')`);
-    params.push(word);
+    where.add("EXISTS(SELECT 1 FROM session_slug_words w WHERE w.session=s.id AND w.word GLOB ?||'*')", word);
   }
-  return { sql: `(${sql.join(" AND ")})`, params };
+  return where;
 }
 
 export { EntryId, SessionId };

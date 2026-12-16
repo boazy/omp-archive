@@ -62,6 +62,8 @@ test("invalid options point to the relevant help before opening the database", (
   expect(() => box.run("source", "import", "-v", "-q")).toThrow("source import --help");
   expect(() => box.run("job", "status", "--time", "05:00")).toThrow("job status --help");
   expect(() => box.run("fact", "list", "-s", "abc")).toThrow("ompa source scan");
+  expect(() => box.run("fact", "list", "-k", "guess")).toThrow("recommendation");
+  expect(() => box.run("fact", "list", "--since", "2026-02-30")).toThrow("Invalid date");
 });
 
 test("XDG overrides and model chains work; malformed selectors are not ignored", async () => {
@@ -131,6 +133,10 @@ test("scan and no-model archive select isolated OMP sessions without altering so
   expect(() => box.run("fact", "show", "fixture-notes/none")).toThrow("Fact not found");
   expect(JSON.parse(box.run("fact", "list", "-s", "019c62", "-S", "windmill"))).toEqual([]);
   expect(JSON.parse(box.run("fact", "search", "windmill"))).toEqual([]);
+  expect(JSON.parse(box.run("message", "search", "--any", "nothing", "windmill,mill", "--since", "2026-02-16", "--until", "2026-02-16"))).toMatchObject(hit);
+  expect(JSON.parse(box.run("message", "search", "windmill", "--until", "2026-02-15"))).toEqual([]);
+  expect(JSON.parse(box.run("session", "list", "--since", "2026-02-17"))).toEqual([]);
+  expect(() => box.run("fact", "list", "--since", "2mo", "--until", "4mo")).toThrow("later than --until");
   expect(JSON.parse(box.run("session", "show", "019c62", "--leaf", "01234567")).messages).toMatchObject([{ text: "Locate the windmill" }]);
   expect(JSON.parse(box.run("message", "show", `01234567@${id}`))).toMatchObject({ session: id, text: "Locate the windmill" });
   expect(box.run("message", "show", "01234567@019c62", "--text")).toContain("Locate the windmill");

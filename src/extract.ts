@@ -2,12 +2,14 @@ import { z } from "zod";
 import { EntryId, type Complete, InvalidReply, type Message, type ModelId } from "./domain";
 
 export const promptVersion = 1;
+export const factKinds = ["decision", "finding", "preference", "constraint", "solution", "question", "recommendation"] as const;
+export const factStatuses = ["proposed", "confirmed", "rejected", "superseded"] as const;
 const factSchema = z.object({
-  kind: z.enum(["decision", "finding", "preference", "constraint", "solution", "question", "recommendation"]),
+  kind: z.enum(factKinds),
   subject: z.string().trim().min(1),
   content: z.string().trim().min(1),
   reason: z.string().nullable().optional(),
-  status: z.enum(["proposed", "confirmed", "rejected", "superseded"]).default("proposed"),
+  status: z.enum(factStatuses).default("proposed"),
   sources: z.array(EntryId).min(1),
 });
 const response = z.object({

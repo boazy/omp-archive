@@ -9,6 +9,7 @@ import type { Fact, Knowledge } from "../src/extract";
 import { FactId, titleSlugs } from "../src/ids";
 import { preserve } from "../src/preserve";
 import { migrateTo, SCHEMA_VERSION } from "../src/schema";
+import { concepts } from "../src/query";
 import { Store } from "../src/store";
 
 const settings = Settings.parse({});
@@ -121,9 +122,9 @@ test("a query on a first-format archive upgrades it once, keeps a private backup
   try {
     expect(store.fact("7")).toMatchObject({ slug: "desk-height", session_slug: "standing-desk", timestamp: 4, sources: ["m2"] });
     expect(store.resolve("desk-notes")).toBe("s-raw" as SessionId);
-    expect(store.facts(["elbow"], { limit: 5 }).map(f => String(f.id))).toEqual(["7"]);
-    expect(store.searchSessions(["ergonomics"], { limit: 5 })).toMatchObject([{ id: "s-old" }]);
-    expect(store.searchMessages(["105"], { limit: 5 })).toMatchObject([{ entry: "m2" }]);
+    expect(store.facts(concepts(["elbow"]), { limit: 5 }).map(f => String(f.id))).toEqual(["7"]);
+    expect(store.searchSessions(concepts(["ergonomics"]), { limit: 5 })).toMatchObject([{ id: "s-old" }]);
+    expect(store.searchMessages(concepts(["105"]), { limit: 5 })).toMatchObject([{ entry: "m2" }]);
     expect(store.show("s-old" as SessionId, false).extraction_status).toBe("complete");
     expect(store.show("s-raw" as SessionId, false).extraction_status).toBe("none");
     expect(store.verify).toBeDefined();

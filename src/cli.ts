@@ -2,7 +2,10 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { type Command, InvalidArgumentError, Option, type OptionValues } from "@commander-js/extra-typings";
 import { editSettings, loadSettings, paths } from "./config";
+import { dateRange, parseDay } from "./dates";
 import { renderQuery, type QueryCommand, type QueryResults } from "./display";
+import { factKinds, factStatuses } from "./extract";
+import { concepts } from "./query";
 import { EntryId, type Message, SessionId } from "./domain";
 import { errorMessage } from "./errors";
 import { examples, group, NAME, program, runCli } from "./help";
@@ -92,7 +95,23 @@ const noModel = () => new Option("-x, --no-extract", "Skip model calls and save 
 const preview = () => new Option("-n, --dry-run", "Preview changes without writing or calling a model");
 const verbose = () => new Option("-v, --verbose", "Also explain why each skipped session was skipped").conflicts("quiet");
 const quiet = () => new Option("-q, --quiet", "Print only errors and machine-readable records");
-const words = "Words to match. Use -- before a word that starts with a dash.";
+const words = "Words to match. Each word must match; separate alternatives with commas, such as chair,seat. Use -- before a word that starts with a dash.";
+const any = () => new Option("--any", "Match any word or alternative instead of every word");
+const since = () => new Option("--since <date>", "From this local day: YYYY-MM-DD, today, yesterday, or an age such as 10d, 3w, 4mo").argParser(value => parseDay(value, "start"));
+const until = () => new Option("--until <date>", "Through this local day, in the same forms as --since").argParser(value => parseDay(value, "end"));
+const repeat = <T extends string>(choices: readonly T[]) => (value: string, previous: T[] = []) => {
+  if (!choices.includes(value as T)) throw new InvalidArgumentError(`Choose from ${choices.join(", ")}.`);
+  return [...previous, value as T];
+};
+
+function dated<A extends unknown[], O extends OptionValues>(cmd: Command<A, O>) {
+  return cmd.addOption(since()).addOption(until());
+}
+
+/** Validated dates and parsed concepts shared by the search commands. */
+function scope<T extends { since?: number; until?: number; any?: boolean }>(options: T, terms: string[] = []) {
+  return { filters: { ...options, ...dateRange(options.since, options.until) }, list: concepts(terms, options.any) };
+}
 
 program.commandsGroup("Search the archive:");
 
@@ -100,22 +119,26 @@ const session = group(program, "session", "List, search and read archived sessio
   "Work with archived conversations. These commands read only the local archive, never OMP's live sessions.",
   "session list -l 5", "session search migration", "session show 019c62");
 
-outputOptions(session.command("list")
+outputOptions(dated(session.command("list")
   .summary("List archived sessions, most recent first")
-  .description("List archived sessions by their last activity. Filters narrow the list without search words.")
+  .description("List archived sessions by their last activity. Filters narrow the list without search words. With dates, only sessions with archived messages in that period are listed.")
   .addOption(project()).addOption(tag())
-  .option("--id <pattern>", "Match session slugs: desk-* (prefix), *-lamp (suffix), *-office-* (word), or a slug or ID prefix", nonempty)
+  .option("--id <pattern>", "Match session slugs: desk-* (prefix), *-lamp (suffix), *-office-* (word), or a slug or ID prefix", nonempty))
   .addOption(limit()))
-  .addHelpText("after", examples("session list", "session list -t storage -l 5", "session list --id 'desk-*'"))
-  .action(options => query("sessions", options, store => store.sessions(options)));
+  .addHelpText("after", examples("session list", "session list -t storage --since 30d", "session list --id 'desk-*'"))
+  .action(options => query("sessions", options, store => store.sessions(scope(options).filters)));
 
-outputOptions(session.command("search")
+outputOptions(dated(session.command("search")
   .summary("Search session titles, summaries and tags")
-  .description("Find archived sessions whose title, summary or tags contain every word.")
+  .description("Find archived sessions whose title, summary or tags match the words, best match first.")
   .argument("<words...>", words)
-  .addOption(project()).addOption(tag()).addOption(limit()))
-  .addHelpText("after", examples("session search backup", "session search -- --dry-run"))
-  .action((terms, options) => query("search", options, store => store.searchSessions(terms, options)));
+  .addOption(any()).addOption(project()).addOption(tag()))
+  .addOption(limit()))
+  .addHelpText("after", examples("session search backup", "session search --any lamp light bulb", "session search -- --dry-run"))
+  .action((terms, options) => query("search", options, store => {
+    const { filters, list } = scope(options, terms);
+    return store.searchSessions(list, filters);
+  }));
 
 for (const view of ["show", "tree"] as const) {
   const tree = view === "tree";
@@ -133,17 +156,20 @@ const message = group(program, "message", "Search and read archived messages",
   "Find individual archived messages and read them with their source details.",
   "message search 'connection pool'", "message show 0a1b2c3d@019c62");
 
-outputOptions(message.command("search")
+outputOptions(dated(message.command("search")
   .summary("Search the text of archived messages")
-  .description("Find archived messages that contain every word.")
+  .description("Find archived messages that match the words, best match first. Dates apply to each message's own time.")
   .argument("<words...>", words)
-  .addOption(project()).addOption(tag()).addOption(archived())
-  .addOption(new Option("-r, --role <role>", "Match messages from one author").choices(["user", "assistant", "advisor"] as const))
+  .addOption(any()).addOption(project()).addOption(tag()).addOption(archived())
+  .addOption(new Option("-r, --role <role>", "Match messages from one author").choices(["user", "assistant", "advisor"] as const)))
   .addOption(limit()))
-  .addHelpText("after", examples("message search timeout -r user", "message search retry -s 019c62"))
-  .action((terms, options) => query("search", options, store => store.searchMessages(terms, {
-    ...options, role: options.role as Message["role"] | undefined, session: options.session ? store.resolve(options.session) : undefined,
-  })));
+  .addHelpText("after", examples("message search timeout -r user", "message search retry,backoff -s 019c62", "message search lamp --since 2026-03-01 --until 2026-03-31"))
+  .action((terms, options) => query("search", options, store => {
+    const { filters, list } = scope(options, terms);
+    return store.searchMessages(list, {
+      ...filters, role: options.role as Message["role"] | undefined, session: options.session ? store.resolve(options.session) : undefined,
+    });
+  }));
 
 outputOptions(message.command("show")
   .summary("Read one archived message")
@@ -157,27 +183,37 @@ const fact = group(program, "fact", "List and search extracted facts",
   "fact list -s 019c62", "fact search backup schedule");
 
 function factFilters<A extends unknown[], O extends OptionValues>(cmd: Command<A, O>) {
-  return outputOptions(cmd.addOption(project()).addOption(tag()).addOption(archived())
-    .option("-S, --subject <text>", "Match subjects containing this text", nonempty)
+  return outputOptions(dated(cmd.addOption(project()).addOption(tag()).addOption(archived())
+    .option("-k, --kind <kind>", `Match a fact kind; repeat for several: ${factKinds.join(", ")}`, repeat(factKinds))
+    .option("--status <status>", `Match a status; repeat for several: ${factStatuses.join(", ")}`, repeat(factStatuses))
+    .option("-S, --subject <text>", "Match subjects containing this text", nonempty))
     .addOption(limit()));
+}
+
+/** Fact filters with the session resolved and dates checked. Dates apply to the latest supporting message. */
+function factScope(store: Store, options: Parameters<typeof scope>[0] & { limit: number; session?: string; kind?: string[]; status?: string[] }, terms?: string[]) {
+  const { filters, list } = scope(options, terms);
+  return { list, filters: { ...filters, kinds: options.kind, statuses: options.status, session: options.session ? store.resolve(options.session) : undefined } };
 }
 
 factFilters(fact.command("list")
   .summary("List facts, newest evidence first")
-  .description("List extracted facts with the IDs of the messages that support them. Filters narrow the list without search words."))
-  .addHelpText("after", examples("fact list -S storage", "fact list -s 019c62 -l 5"))
-  .action(options => query("facts", options, store => store.facts([], {
-    ...options, session: options.session ? store.resolve(options.session) : undefined,
-  })));
+  .description("List extracted facts with the IDs of the messages that support them. Filters narrow the list without search words. Dates apply to each fact's latest supporting message."))
+  .addHelpText("after", examples("fact list -k decision -k user_choice", "fact list -s 019c62 -l 5", "fact list --since 4mo --until 2mo"))
+  .action(options => query("facts", options, store => {
+    const { filters } = factScope(store, options);
+    return store.facts([], filters);
+  }));
 
 factFilters(fact.command("search")
   .summary("Search fact subjects, content and reasons")
-  .description("Find facts whose subject, content or reason contains every word.")
-  .argument("<words...>", words))
-  .addHelpText("after", examples("fact search backup", "fact search retry -s 019c62"))
-  .action((terms, options) => query("facts", options, store => store.facts(terms, {
-    ...options, session: options.session ? store.resolve(options.session) : undefined,
-  })));
+  .description("Find facts that match the words, best match first. Subjects weigh most, then content, then reasons. Confirmed decisions and choices rank above alternatives, which stay in the list unless you filter them out.")
+  .argument("<words...>", words).addOption(any()))
+  .addHelpText("after", examples("fact search lamp,light bulb", "fact search --any chair seat stool", "fact search backup --status confirmed"))
+  .action((terms, options) => query("facts", options, store => {
+    const { filters, list } = factScope(store, options, terms);
+    return store.facts(list, filters);
+  }));
 
 outputOptions(fact.command("show")
   .summary("Show one fact with its sources")

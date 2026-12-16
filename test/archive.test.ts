@@ -3,6 +3,7 @@ import { Settings } from "../src/config";
 import { EntryId, ModelId, SessionId, type Conversation, type Message } from "../src/domain";
 import { extract, type Fact } from "../src/extract";
 import { preserve } from "../src/preserve";
+import { concepts } from "../src/query";
 import { Store } from "../src/store";
 
 const settings = Settings.parse({});
@@ -86,13 +87,13 @@ test("search, trace and update a branched session in place", async () => {
   try {
     const messages = await Promise.all(conversation.messages.map(m => preserve(m, settings)));
     store.save(conversation, messages, evidence);
-    expect(store.searchMessages(["DuckDB"], { tag: "local", limit: 2 })).toMatchObject([{ entry: sibling.id }]);
-    expect(store.searchMessages(["DuckDB"], { limit: 2, role: "user" })).toEqual([]);
-    expect(store.searchSessions(["embedded"], { limit: 5 })).toMatchObject([{ id: conversation.id, entry: null }]);
-    expect(store.searchSessions(["storage"], { limit: 2, project: "/other" })).toEqual([]);
+    expect(store.searchMessages(concepts(["DuckDB"]), { tag: "local", limit: 2 })).toMatchObject([{ entry: sibling.id }]);
+    expect(store.searchMessages(concepts(["DuckDB"]), { limit: 2, role: "user" })).toEqual([]);
+    expect(store.searchSessions(concepts(["embedded"]), { limit: 5 })).toMatchObject([{ id: conversation.id, entry: null }]);
+    expect(store.searchSessions(concepts(["storage"]), { limit: 2, project: "/other" })).toEqual([]);
     expect(store.facts([], { limit: 2, subject: "Stora" })).toMatchObject([{ sources: [chosen.id], timestamp: 3 }]);
-    expect(store.facts(["sqlite"], { limit: 2 })).toHaveLength(1);
-    expect(store.facts(["sqlite", "postgres"], { limit: 2 })).toEqual([]);
+    expect(store.facts(concepts(["sqlite"]), { limit: 2 })).toHaveLength(1);
+    expect(store.facts(concepts(["sqlite", "postgres"]), { limit: 2 })).toEqual([]);
     const view = store.show(store.resolve("abc"), false, chosen.id);
     expect(view.messages.map(m => m.entry)).toEqual([question.id, advice.id, chosen.id]);
     expect(view.messages.at(-1)).toMatchObject({ model, effort: "high" });
@@ -101,7 +102,7 @@ test("search, trace and update a branched session in place", async () => {
     expect(store.verify()).toMatchObject({ sessions: 1, facts: 1, messages: 4, extracted: 1 });
     // A new import without extraction keeps earlier facts that still have evidence and marks them outdated.
     store.save({ ...conversation, modified: 5 }, messages.slice(0, 3));
-    expect(store.searchMessages(["DuckDB"], { limit: 5 })).toEqual([]);
+    expect(store.searchMessages(concepts(["DuckDB"]), { limit: 5 })).toEqual([]);
     expect(store.verify()).toMatchObject({ sessions: 1, facts: 1, messages: 3, extracted: 0 });
     expect(store.show(conversation.id, false).extraction_status).toBe("outdated");
     // Without its only source the fact is retired, not deleted.

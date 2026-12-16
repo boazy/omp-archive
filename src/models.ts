@@ -27,7 +27,16 @@ export interface ModelClient {
 	complete: Complete;
 	/** Prices of every candidate in attempt order, so a budget check can assume the most expensive fallback. */
 	pricing: Pricing[];
+	/** Tokens and billed cost of every reply so far, including replies that failed validation. */
+	usage: Usage;
 	close: () => void | Promise<void>;
+}
+
+export interface Usage {
+	input: number;
+	output: number;
+	/** USD the providers reported; 0 when they report none. */
+	cost: number;
 }
 
 /** USD per million tokens. `known` is false when the catalog has no price, which is not the same as free. */
@@ -229,7 +238,7 @@ function responseText(message: AssistantMessage): string {
 }
 
 /** Try the next configured candidate if the reply fails this operation's validation. */
-export function createComplete(candidates: readonly Candidate[], backend: ModelBackend): Complete {
+export function createComplete(candidates: readonly Candidate[], backend: ModelBackend, usage?: Usage): Complete {
 	return async (system, input, decode) => {
 		const request = { system: redactCredentials(system), input: redactCredentials(input) };
 		const attempts: { model: ModelId; reason: string }[] = [];
@@ -244,6 +253,11 @@ export function createComplete(candidates: readonly Candidate[], backend: ModelB
 			if (!response) {
 				attempts.push({ model: c.id, reason: "no usable credential" });
 				continue;
+			}
+			if (usage && response.usage) {
+				usage.input += response.usage.input;
+				usage.output += response.usage.output;
+				usage.cost += response.usage.cost?.total ?? 0;
 			}
 			if (response.stopReason === "aborted") throw new Error(`Completion aborted on ${c.id}`);
 			if (response.stopReason === "error") {
@@ -279,7 +293,8 @@ export async function openModelWith(plan: ModelPlan, backend: ModelBackend): Pro
 		await backend.close();
 		throw error;
 	}
-	return { complete: createComplete(candidates, backend), pricing: candidates.map(pricingOf), close: () => backend.close() };
+	const usage: Usage = { input: 0, output: 0, cost: 0 };
+	return { complete: createComplete(candidates, backend, usage), pricing: candidates.map(pricingOf), usage, close: () => backend.close() };
 }
 
 /**
@@ -295,12 +310,23 @@ async function loadGlobalSettings(): Promise<Settings> {
 	}
 }
 
-async function openSdkBackend(): Promise<ModelBackend> {
+/** OMP's global settings, credentials and model registry. Close it to release the credential store. */
+export async function openOmp() {
 	const settings = await loadGlobalSettings();
 	const authStorage = await discoverSessionAuthStorage(undefined, { settings });
 	try {
 		const registry = new ModelRegistry(authStorage, undefined, { settings });
 		await registry.refresh("online-if-uncached");
+		return { settings, registry, close: () => authStorage.close() };
+	} catch (error) {
+		authStorage.close();
+		throw error;
+	}
+}
+
+async function openSdkBackend(): Promise<ModelBackend> {
+	const { settings, registry, close } = await openOmp();
+	try {
 		const disabled = disabledProviderIds(settings);
 		const enabled = (models: Model<Api>[]) => models.filter(model => !disabled.has(model.provider));
 		return {
@@ -329,10 +355,10 @@ async function openSdkBackend(): Promise<ModelBackend> {
 					),
 				);
 			},
-			close: () => authStorage.close(),
+			close,
 		};
 	} catch (error) {
-		authStorage.close();
+		close();
 		throw error;
 	}
 }

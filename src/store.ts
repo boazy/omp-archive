@@ -209,7 +209,7 @@ export interface SessionView {
 type MessageRow = Omit<ArchivedMessage, "effort"> & { effort: number | null };
 type FactRow = Omit<FactRecord, "id" | "sources"> & { public: number; sources: string };
 
-function sessionScope(where: Where, filters: Filters) {
+function sessionScope(where: Where, filters: { project?: string; tag?: string }) {
   if (filters.project !== undefined) where.add("s.project=?", filters.project);
   if (filters.tag !== undefined) where.add("EXISTS(SELECT 1 FROM session_tags WHERE session=s.id AND tag=?)", filters.tag.toLowerCase());
   return where;
@@ -234,6 +234,15 @@ const factWeight = `(CASE f.kind WHEN 'decision' THEN 1.5 WHEN 'user_choice' THE
   WHEN 'question' THEN 0.8 ELSE 1.0 END) * (CASE f.status WHEN 'confirmed' THEN 1.2 WHEN 'rejected' THEN 0.7
   WHEN 'superseded' THEN 0.7 ELSE 1.0 END)`;
 const factText = "f.subject||' '||f.content||' '||coalesce(f.reason,'')";
+
+function factScope(filters: Omit<FactFilters, "limit">) {
+  const where = timeScope(sessionScope(new Where().add("f.retired IS NULL"), filters), "f.timestamp", filters);
+  if (filters.session !== undefined) where.add("f.session=?", filters.session);
+  if (filters.subject !== undefined) where.add("instr(lower(f.subject),lower(?))>0", filters.subject);
+  if (filters.kinds?.length) where.add("f.kind IN (SELECT value FROM json_each(?))", JSON.stringify(filters.kinds));
+  if (filters.statuses?.length) where.add("f.status IN (SELECT value FROM json_each(?))", JSON.stringify(filters.statuses));
+  return where;
+}
 
 const messageColumns = (body: string) => `m.entry,m.parent,m.timestamp,m.role,m.advisor,m.severity,m.label,
   models.name model,m.effort,m.preservation,m.original_bytes,shortener.name shortened_by,${body} text
@@ -557,11 +566,7 @@ export class Store {
    * content and reason weigh 5, 3 and 1, and settled kinds and statuses rank higher.
    */
   facts(list: Concept[], filters: FactFilters): FactRecord[] {
-    const where = timeScope(sessionScope(new Where().add("f.retired IS NULL"), filters), "f.timestamp", filters);
-    if (filters.session !== undefined) where.add("f.session=?", filters.session);
-    if (filters.subject !== undefined) where.add("instr(lower(f.subject),lower(?))>0", filters.subject);
-    if (filters.kinds?.length) where.add("f.kind IN (SELECT value FROM json_each(?))", JSON.stringify(filters.kinds));
-    if (filters.statuses?.length) where.add("f.status IN (SELECT value FROM json_each(?))", JSON.stringify(filters.statuses));
+    const where = factScope(filters);
     if (!list.length) {
       return this.db.query<FactRow, Params>(`SELECT ${factColumns()} WHERE ${where} ORDER BY f.timestamp DESC LIMIT ?`)
         .all(...where.params, filters.limit).map(toFact);
@@ -570,6 +575,23 @@ export class Store {
     return this.ranked<FactRow>(`SELECT ${factColumns()} LEFT JOIN (SELECT rowid,bm25(fact_index,5,3,1) score
         FROM fact_index WHERE fact_index MATCH ?) r ON r.rowid=f.id
       WHERE ${where} ORDER BY coalesce(r.score,0)*${factWeight}, f.timestamp DESC LIMIT ?`, list, where, filters.limit).map(toFact);
+  }
+
+  /** How many current facts the filters select, before any search words. */
+  countFacts(filters: Omit<FactFilters, "limit">): number {
+    const where = factScope(filters);
+    return this.db.query<{ n: number }, Params>(`SELECT count(*) n FROM facts f JOIN sessions s ON s.id=f.session WHERE ${where}`)
+      .get(...where.params)!.n;
+  }
+
+  /** Relations that touch any of these facts. */
+  relationsOf(ids: FactId[]): { from: FactId; type: RelationType; to: FactId }[] {
+    if (!ids.length) return [];
+    return this.db.query<{ source: number; type: RelationType; target: number }, [string]>(`SELECT a.public source,r.type,b.public target
+      FROM fact_relations r JOIN facts a ON a.id=r.source JOIN facts b ON b.id=r.target
+      WHERE a.public IN (SELECT value FROM json_each(?1)) OR b.public IN (SELECT value FROM json_each(?1))
+      ORDER BY a.public,r.type,b.public`).all(JSON.stringify(ids.map(id => id.value)))
+      .map(e => ({ from: FactId.of(e.source), type: e.type, to: FactId.of(e.target) }));
   }
 
   /** Runs a query whose first parameter is the ranking expression; substring-only searches rank by time. */
@@ -682,12 +704,9 @@ export class Store {
     // Relations of the anchor fact, or of the facts that cite an anchor message.
     const centers = anchorFacts.length ? anchorFacts
       : citing.filter(f => f.sources && (JSON.parse(f.sources) as string[]).some(e => anchorSet.has(e))).map(f => f.public);
-    const edges = db.query<{ source: number; type: RelationType; target: number }, [string]>(`SELECT a.public source,r.type,b.public target
-      FROM fact_relations r JOIN facts a ON a.id=r.source JOIN facts b ON b.id=r.target
-      WHERE a.public IN (SELECT value FROM json_each(?1)) OR b.public IN (SELECT value FROM json_each(?1))
-      ORDER BY a.public,r.type,b.public`).all(JSON.stringify(centers));
+    const edges = this.relationsOf(centers.map(FactId.of));
     const listed = new Set(citing.map(f => f.public));
-    const extra = [...new Set([...anchorFacts, ...edges.flatMap(e => [e.source, e.target])])].filter(n => !listed.has(n));
+    const extra = [...new Set([...anchorFacts, ...edges.flatMap(e => [e.from.value, e.to.value])])].filter(n => !listed.has(n));
     const others = extra.length ? db.query<Row, [string]>(`${select} WHERE f.public IN (SELECT value FROM json_each(?)) ORDER BY f.public`)
       .all(JSON.stringify(extra)) : [];
     view.facts = [...citing, ...others].map(({ key: _, retired, ...row }) => {
@@ -695,7 +714,7 @@ export class Store {
       return { ...fact, retired, anchor: anchorFacts.includes(fact.id.value), cites_anchor: fact.sources.some(e => anchorSet.has(e)),
         nearby: listed.has(fact.id.value) };
     });
-    view.relations = edges.map(e => ({ from: FactId.of(e.source), type: e.type, to: FactId.of(e.target) }));
+    view.relations = edges;
     return view;
   }
 

@@ -1,3 +1,4 @@
+import type { AskResult } from "./ask";
 import type { Settings } from "./config";
 import type { EntryId, SessionId } from "./domain";
 import type { ArchivedMessage, ContextView, Coverage, FactDetail, FactRecord, RelatedFacts, SearchHit, SessionListing, SessionView,
@@ -23,6 +24,7 @@ export interface QueryResults {
   fact: FactDetail;
   related: RelatedFacts;
   context: ContextView;
+  ask: Omit<AskResult, "explain"> & { explain?: AskResult["explain"] };
   coverage: Coverage & { archiveAfterDays: number };
   tree: SessionView;
   show: SessionView;
@@ -41,6 +43,7 @@ const renderers: { [C in QueryCommand]: (result: QueryResults[C], width: number)
   fact: renderFact,
   related: renderRelated,
   context: renderContext,
+  ask: renderAsk,
   coverage: renderCoverage,
   tree: renderTree,
   show: renderShow,
@@ -267,6 +270,50 @@ function renderRelated({ fact, relations }: RelatedFacts, width: number) {
   if (!relations.length) return [...lines, "", ...wrap(`No explicit relations. Try ompa context fact:${fact.id} for nearby evidence.`, width)];
   lines.push("", plural(relations.length, "relation"));
   for (const r of relations) lines.push("", relationLine(fact, r), ...factBlock(r.fact, width).slice(1).map(line => `  ${line}`));
+  return lines;
+}
+
+// ask
+
+function renderAsk(r: QueryResults["ask"], width: number) {
+  const evaluated = r.engine === "direct" ? "ranked locally, not classified"
+    : `${count(r.evaluated)} of ${plural(r.candidates, "candidate")} classified${r.complete ? "" : " (incomplete)"}`;
+  const lines = [...wrap(`${r.results.length ? plural(r.results.length, "result") : "No results"} for: ${excerpt(r.question)}`, width),
+    ...wrap(`Engine ${r.engine}${r.deep ? ", whole scope" : ""}: ${evaluated}. Scope: ${plural(r.scope, "fact")}.`, width, "  ")];
+  const c = r.counts;
+  if (r.engine !== "direct") {
+    lines.push(...wrap(`Direct ${c.direct}, supporting ${c.supporting}, alternative ${c.alternative}, contradictory ${c.contradictory}, irrelevant ${c.irrelevant}, not classified ${c.unclassified}.`, width, "  "));
+  }
+  for (const row of r.results) {
+    const block = factBlock(row.fact, width);
+    block[0] = `${row.class ?? "unclassified"}  ${block[0]}${row.confidence === null ? "" : `  (${Math.round(row.confidence * 100)}%)`}`;
+    lines.push("", ...block);
+  }
+  if (r.relations.length) lines.push("", "Relations", ...r.relations.map(e => `  ${e.from} ${e.type.replace("_", " ")} ${e.to}`));
+  if (r.notes.length) lines.push("", ...r.notes.flatMap(note => wrap(note, width)));
+  if (r.explain) {
+    const e = r.explain;
+    lines.push("", "Explain", ...fields([
+      ["Engine", e.requestedEngine === e.engine ? e.engine : `${e.engine} (chosen by ${e.requestedEngine})`],
+      ["Whole scope", e.deep === false ? "no" : e.deep],
+      ["Search words", e.terms.length ? e.terms.map(inline).join(", ") : "none"],
+      ["Facts in scope", count(e.scopeFacts)],
+      ["Keyword matches", count(e.keywordMatches)],
+      ["Candidates", count(e.candidates)],
+      ["Evaluated", count(e.evaluated)],
+      ["Skipped by rank", count(e.skipped)],
+      ["Failed or stopped", count(e.failed)],
+      ["Cache hits", count(e.cacheHits)],
+      ["Model requests", count(e.requests)],
+      ["Models", e.models.length ? e.models.map(inline).join(", ") : "none"],
+      ["Tokens", `${count(e.tokens.input)} in, ${count(e.tokens.output)} out`],
+      ["Cost", e.costUsd.reported !== null ? `$${e.costUsd.reported.toFixed(4)} reported`
+        : e.costUsd.estimated !== null ? `about $${e.costUsd.estimated.toFixed(4)} estimated` : "none or unknown"],
+      ["Time", `${(e.elapsedMs / 1000).toFixed(2)} s`],
+    ], "  "));
+  }
+  for (const view of r.context ?? []) lines.push("", ...renderContext(view, width));
+  if (r.results.length) lines.push("", ...hint("Read a result in context:", "ompa context fact:ID", width));
   return lines;
 }
 

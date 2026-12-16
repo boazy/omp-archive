@@ -35,7 +35,7 @@ export class FactId {
 }
 
 // Words that say nothing about a conversation's subject.
-const filler = new Set([
+export const filler = new Set([
   "a", "about", "after", "again", "all", "also", "an", "and", "any", "are", "as", "at", "be", "before", "best", "between",
   "but", "by", "can", "chat", "could", "discussion", "do", "does", "for", "from", "get", "help", "how", "i", "if", "in",
   "into", "is", "it", "its", "let", "lets", "me", "my", "need", "new", "of", "on", "or", "our", "please", "question",

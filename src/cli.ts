@@ -1,7 +1,10 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { type Command, InvalidArgumentError, Option, type OptionValues } from "@commander-js/extra-typings";
-import { contextIncludes, editSettings, loadSettings, paths } from "./config";
+import { ask } from "./ask";
+import { createInterface } from "node:readline/promises";
+import { type CacheStats, clearCache, SearchCache } from "./cache";
+import { contextIncludes, editSettings, engines, loadSettings, paths } from "./config";
 import { dateRange, parseDay } from "./dates";
 import { renderQuery, type QueryCommand, type QueryResults } from "./display";
 import { factKinds, factStatuses } from "./extract";
@@ -34,6 +37,15 @@ function query<C extends QueryCommand>(view: C, options: Output, read: (store: S
   }
   const store = new Store(database, !writable);
   try { print(view, read(store), options); } finally { store.close(); }
+}
+
+async function queryAsync<C extends QueryCommand>(view: C, options: Output, read: (store: Store) => Promise<QueryResults[C]>) {
+  const { database } = paths();
+  if (!existsSync(database)) {
+    throw new Error(`No archive found at ${database}.\nRun '${NAME} source scan' to preview sessions, then '${NAME} source import --no-extract' to save them locally.`);
+  }
+  const store = new Store(database, true);
+  try { print(view, await read(store), options); } finally { store.close(); }
 }
 
 function nonempty(value: string) {
@@ -120,6 +132,64 @@ const distance = (value: string) => {
   if (!/^\d+$/.test(value) || Number(value) > 100) throw new InvalidArgumentError("Choose a whole number from 0 to 100.");
   return Number(value);
 };
+
+function money(value: string) {
+  if (!/^\d+(\.\d+)?$/.test(value) || Number(value) > 1000) throw new InvalidArgumentError("Use a dollar amount from 0 to 1000, such as 0.5.");
+  return Number(value);
+}
+
+/** Approval for a costly run. Without a terminal there is nobody to ask, so the run is refused. */
+async function confirm(message: string) {
+  if (!process.stdin.isTTY || !process.stderr.isTTY) return false;
+  const prompt = createInterface({ input: process.stdin, output: process.stderr });
+  try {
+    return /^y(es)?$/i.test((await prompt.question(`${message} [y/N] `)).trim());
+  } finally {
+    prompt.close();
+  }
+}
+
+outputOptions(dated(program.command("ask")
+  .summary("Find evidence for a question, with optional model help")
+  .description(`Rank archived facts for a question and, depending on the engine, classify them as direct, supporting, alternative, contradictory or irrelevant. The result is evidence with IDs, dates and sources, not an answer. Filters always limit what is searched and sent. auto returns up to 14 candidates directly, sends up to 100 to one @smol request, judges up to 500 with @judge, and judges only the best-ranked 500 of a larger set unless --deep. A scope of up to 500 facts is evaluated whole. Runs over the cost limit need approval.`)
+  .argument("<question>", "The question, in quotes", nonempty)
+  .option("--keyword <words>", "Extra search words; commas separate alternatives. Repeat for more.", (value: string, previous: string[] = []) => [...previous, nonempty(value)])
+  .addOption(new Option("-e, --engine <engine>", "auto, direct (no model), smol (grouped LLM) or judge (one judgment per fact)").choices(engines))
+  .option("-D, --deep", "Evaluate every fact in scope, not only keyword matches")
+  .option("-C, --context", "Add messages and facts around the strongest results")
+  .option("--explain", "Report counts, engine, models, cache hits, tokens, cost and time")
+  .option("--max-cost <usd>", "Allow up to this estimated cost for this run instead of search.maxCostUsd", money)
+  .option("--no-cache", "Ignore and do not update the search cache")
+  .addOption(project()).addOption(tag()).addOption(archived())
+  .option("-k, --kind <kind>", "Match a fact kind; repeat for several", repeat(factKinds))
+  .option("--status <status>", "Match a status; repeat for several", repeat(factStatuses)))
+  .addOption(limit()))
+  .addHelpText("after", examples("ask \"Which desk lamp did I pick?\"", "ask \"Why did we drop the queue?\" -p \"$PWD\" -e judge --explain",
+    "ask \"What did I order?\" --since 4mo --until 2mo -k user_action -D"))
+  .action(async (question, options) => {
+    const settings = await loadSettings();
+    const { cache: cachePath } = paths();
+    const cache = options.cache && settings.search.cache.enabled ? new SearchCache(cachePath) : undefined;
+    try {
+      await queryAsync("ask", options, async store => {
+        const { filters } = factScope(store, options);
+        const { limit: shown, ...scoped } = filters;
+        const result = await ask(store, {
+          question, keywords: options.keyword ?? [], filters: scoped, engine: options.engine ?? settings.search.engine,
+          deep: !!options.deep, context: !!options.context, limit: shown, maxCost: options.maxCost,
+        }, settings, {
+          cache, confirm,
+          // The OMP SDK loads only when a model engine runs, so help and local search stay fast.
+          llm: async () => (await import("./models")).openModel(settings.search.llm),
+          judge: async () => (await import("./judge")).openJudge(settings.search.judge),
+        });
+        return options.explain ? result : { ...result, explain: undefined };
+      });
+    } finally {
+      cache?.prune(settings.search.cache.maxAgeDays, settings.search.cache.maxSizeMiB);
+      cache?.close();
+    }
+  });
 
 outputOptions(program.command("context")
   .summary("Read the messages and facts around a fact or message")
@@ -345,6 +415,44 @@ for (const view of ["stats", "verify"] as const) {
     .addHelpText("after", examples(`db ${view}`, `db ${view} -j`))
     .action(options => query(view, options, store => store[view](), view === "verify"));
 }
+
+const cache = group(program, "cache", "Inspect and clear the search cache",
+  "The search cache keeps model classifications so repeated questions cost less. It holds hashes, fact IDs and classes, never question or fact text, and can be deleted at any time.",
+  "cache stats", "cache prune --older-than 30", "cache clear");
+
+outputOptions(cache.command("stats")
+  .summary("Show the cache size and age")
+  .description("Show where the search cache is, how many entries it holds, its size and its oldest entry."))
+  .addHelpText("after", examples("cache stats"))
+  .action(options => {
+    const { cache: file } = paths();
+    let stats: CacheStats = { path: file, entries: 0, bytes: 0, oldest: null };
+    if (existsSync(file)) {
+      const c = new SearchCache(file);
+      try { stats = c.stats(); } finally { c.close(); }
+    }
+    if (!isText(options)) return console.log(JSON.stringify(stats, null, 2));
+    console.log(`Cache: ${stats.path}\nEntries: ${stats.entries}\nSize: ${(stats.bytes / 1024).toFixed(1)} KiB${stats.oldest ? `\nOldest: ${new Date(stats.oldest).toISOString().slice(0, 10)}` : ""}`);
+  });
+
+cache.command("prune")
+  .summary("Remove old or excess cache entries")
+  .description("Remove entries unused for the given number of days (default: search.cache.maxAgeDays), then the least recently used entries until the cache fits search.cache.maxSizeMiB.")
+  .option("-d, --older-than <days>", "Remove entries unused for this many days", days)
+  .addHelpText("after", examples("cache prune", "cache prune --older-than 30"))
+  .action(async options => {
+    const { search } = await loadSettings();
+    const { cache: file } = paths();
+    if (!existsSync(file)) return console.log("The search cache is empty.");
+    const c = new SearchCache(file);
+    try { console.log(`Removed ${c.prune(options.olderThan ?? search.cache.maxAgeDays, search.cache.maxSizeMiB)} cache entries.`); } finally { c.close(); }
+  });
+
+cache.command("clear")
+  .summary("Delete the search cache")
+  .description("Delete the cache file. The archive is not touched; later searches only run slower until the cache refills.")
+  .addHelpText("after", examples("cache clear"))
+  .action(() => console.log(clearCache(paths().cache) ? "Search cache deleted." : "The search cache is already empty."));
 
 const job = group(program, "job", "Schedule daily maintenance",
   `Schedule '${NAME} maintenance run' for your user account. Install the job first, then enable it when you are ready. Times are local.`,

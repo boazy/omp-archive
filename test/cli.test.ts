@@ -140,6 +140,13 @@ test("scan and no-model archive select isolated OMP sessions without altering so
   expect(JSON.parse(box.run("context", "message:01234567@fixture-notes"))).toMatchObject({ anchors: ["01234567"], facts: [], relations: [] });
   expect(JSON.parse(box.run("context", "message:01234567@fixture-notes", "-i", "messages", "-b", "0", "-a", "0")).messages).toHaveLength(1);
   expect(() => box.run("context", "fact:1", "-b", "101")).toThrow("0 to 100");
+  expect(JSON.parse(box.run("ask", "Where is the windmill?"))).toMatchObject({ engine: "direct", candidates: 0, complete: true, results: [] });
+  expect(JSON.parse(box.run("ask", "windmill", "-e", "direct", "--explain")).explain).toMatchObject({ engine: "direct", scopeFacts: 0 });
+  expect(() => box.run("ask", "x", "-e", "nope")).toThrow("ask --help");
+  expect(() => box.run("ask", "x", "--max-cost", "-1")).toThrow("ask --help");
+  expect(JSON.parse(box.run("cache", "stats"))).toMatchObject({ entries: 0 });
+  expect(box.run("cache", "clear")).toBe("Search cache deleted.");
+  expect(box.run("cache", "clear")).toBe("The search cache is already empty.");
   expect(JSON.parse(box.run("db", "coverage", "--by", "month"))).toMatchObject({ sessions: 1, messages: 1, archiveAfterDays: 21,
     extraction: { none: 1 }, groups: [{ key: "2026-02", sessions: 1 }] });
   expect(JSON.parse(box.run("session", "show", "019c62", "--leaf", "01234567")).messages).toMatchObject([{ text: "Locate the windmill" }]);

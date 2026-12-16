@@ -1,10 +1,12 @@
-import { closeSync, fstatSync, openSync, readFileSync, readSync } from "node:fs";
+import { closeSync, fstatSync, openSync, readSync } from "node:fs";
 import type { Precision } from "./config";
 
 /**
- * Stored vectors and exact scoring. A generation file is immutable: a header, then 64-byte aligned
- * sections holding the row matrix, per-row inverse norms (INT8 only) and the document table that maps
- * archive entities to rows. Rows are unique vectors; several documents may share one.
+ * Stored vectors and exact scoring. A generation file is immutable: a fixed prefix (magic, format,
+ * header length, SHA-256 checksum), a JSON header, then 64-byte aligned sections holding the row matrix,
+ * per-row inverse norms (INT8 only) and the document table that maps archive entities to rows. Rows are
+ * unique vectors; several documents may share one. The checksum covers every byte of the file, prefix,
+ * header and padding included, with its own 32 bytes read as zeros.
  *
  * INT8 rows use symmetric per-row quantization of a unit vector v: m = max|v|,
  * q = clamp(round(127·v/m), -127, 127), rounding halves away from zero, plus invNorm = 1/‖q‖.
@@ -13,8 +15,15 @@ import type { Precision } from "./config";
  */
 
 const MAGIC = "OMPAVEC\0";
-export const FORMAT = 1;
+export const FORMAT = 2;
 const ALIGN = 64;
+/** The checksum field sits at [CHECKSUM_AT, PREFIX); the JSON header starts at PREFIX. */
+const CHECKSUM_AT = 16;
+const PREFIX = 48;
+const ZERO_CHECKSUM = new Uint8Array(PREFIX - CHECKSUM_AT);
+/** Buffered reads move at most this many bytes at a time. */
+const BLOCK = 4 << 20;
+const sectionNames = ["vectors", "norms", "factKeys", "factRows", "sessionKeys", "sessionRows"] as const;
 const bytesPer: Record<Precision, number> = { int8: 1, fp16: 2, fp32: 4 };
 const littleEndian = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
 
@@ -106,10 +115,12 @@ export interface Header {
   projection: number;
   generation: number;
   created: number;
+  /** Digest of the catalog's source hashes in matrix row order. Absent for a standalone matrix. */
+  textDigest?: string;
   /** Session IDs, indexed by the session key section. */
   sessionIds: string[];
-  sections: Record<"vectors" | "norms" | "factKeys" | "factRows" | "sessionKeys" | "sessionRows", [offset: number, length: number]>;
-  /** SHA-256 of every byte after the header. */
+  sections: Record<typeof sectionNames[number], [offset: number, length: number]>;
+  /** Hex SHA-256 of the whole file with the checksum field zeroed. Stored in the binary prefix, not the JSON. */
   checksum: string;
 }
 
@@ -127,24 +138,26 @@ const pad = (n: number) => Math.ceil(n / ALIGN) * ALIGN;
 const bytesOf = (a: ArrayBufferView) => new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
 
 /**
- * Serializes one generation. Returns the file as parts to write in order; the header's checksum
- * covers every later part.
+ * Serializes one generation. Returns the file as parts to write in order; the checksum in the first
+ * part covers all of them.
  */
 export function encodeGeneration(meta: Omit<Header, "format" | "byteOrder" | "rows" | "sessionIds" | "sections" | "checksum" | "precision" | "dimensions">,
   rows: RowBuilder, docs: Documents): Uint8Array[] {
   if (!littleEndian) throw new Error("Semantic indexes need a little-endian CPU");
+  if (rows.rows > 2 ** 31 - 1) throw new Error("A semantic index holds at most 2^31 - 1 rows");
   const sources: [keyof Header["sections"], Uint8Array][] = [
     ["vectors", rows.matrix()], ["norms", rows.inverseNorms() ? bytesOf(rows.inverseNorms()!) : new Uint8Array(0)],
     ["factKeys", bytesOf(docs.factKeys)], ["factRows", bytesOf(docs.factRows)],
     ["sessionKeys", bytesOf(docs.sessionKeys)], ["sessionRows", bytesOf(docs.sessionRows)],
   ];
-  const header: Header = {
-    ...meta, format: FORMAT, byteOrder: "little", precision: rows.precision, dimensions: rows.dimensions, rows: rows.rows,
-    sessionIds: docs.sessionIds, sections: {} as Header["sections"], checksum: "0".repeat(64),
+  const header: Omit<Header, "checksum"> = {
+    format: FORMAT, byteOrder: "little", precision: rows.precision, dimensions: rows.dimensions, rows: rows.rows,
+    profileHash: meta.profileHash, archive: meta.archive, projection: meta.projection, generation: meta.generation, created: meta.created,
+    textDigest: meta.textDigest, sessionIds: docs.sessionIds, sections: {} as Header["sections"],
   };
   // Offsets depend on the header length, which depends on the offsets: settle it with a fixed width.
   const draft = () => new TextEncoder().encode(JSON.stringify(header));
-  let start = pad(16 + draft().byteLength + 256);
+  let start = pad(PREFIX + draft().byteLength + 256);
   const place = () => {
     let offset = start;
     for (const [name, bytes] of sources) {
@@ -153,29 +166,45 @@ export function encodeGeneration(meta: Omit<Header, "format" | "byteOrder" | "ro
     }
   };
   place();
-  while (16 + draft().byteLength > start) { start += ALIGN; place(); }
-  const parts: Uint8Array[] = [];
-  const hasher = new Bun.CryptoHasher("sha256");
-  let position = start;
-  for (const [name, bytes] of sources) {
-    const [offset] = header.sections[name];
-    if (offset > position) { const gap = new Uint8Array(offset - position); parts.push(gap); hasher.update(gap); }
-    parts.push(bytes);
-    hasher.update(bytes);
-    position = offset + bytes.byteLength;
-  }
-  header.checksum = hasher.digest("hex");
+  while (PREFIX + draft().byteLength > start) { start += ALIGN; place(); }
   const json = draft();
   const head = new Uint8Array(start);
   head.set(new TextEncoder().encode(MAGIC));
   const view = new DataView(head.buffer);
   view.setUint32(8, FORMAT, true);
   view.setUint32(12, json.byteLength, true);
-  head.set(json, 16);
-  return [head, ...parts];
+  head.set(json, PREFIX);
+  const parts: Uint8Array[] = [head];
+  let position = start;
+  for (const [name, bytes] of sources) {
+    const [offset] = header.sections[name];
+    if (offset > position) parts.push(new Uint8Array(offset - position));
+    parts.push(bytes);
+    position = offset + bytes.byteLength;
+  }
+  // The checksum field is still zero here, as verification reads it.
+  const hasher = new Bun.CryptoHasher("sha256");
+  for (const part of parts) hasher.update(part);
+  head.set(hasher.digest(), CHECKSUM_AT);
+  return parts;
 }
 
 export class InvalidIndex extends Error {}
+
+/** Reads into `out` from `position` until it is full or the file ends; returns the bytes read. */
+function readAt(fd: number, out: Uint8Array, position: number) {
+  let done = 0;
+  while (done < out.byteLength) {
+    const n = readSync(fd, out, done, out.byteLength - done, position + done);
+    if (n <= 0) break;
+    done += n;
+  }
+  return done;
+}
+
+function readExact(fd: number, out: Uint8Array, position: number) {
+  if (readAt(fd, out, position) !== out.byteLength) throw new InvalidIndex("The semantic index is truncated");
+}
 
 /** Opens files with `mmap` where Bun supports it, and reads them in bounded blocks elsewhere. */
 export function mappingSupported() {
@@ -214,17 +243,15 @@ export class VectorFile {
     const fd = openSync(path, "r");
     try {
       const size = fstatSync(fd).size;
-      const head = new Uint8Array(16);
-      readSync(fd, head, 0, 16, 0);
-      const length = new DataView(head.buffer).getUint32(12, true);
-      if (length > size) throw new InvalidIndex("The semantic index header is damaged");
-      const json = new Uint8Array(16 + length);
-      readSync(fd, json, 0, json.byteLength, 0);
-      const header = parseHeader(json, size);
+      const prefix = new Uint8Array(PREFIX);
+      const { length, checksum } = parsePrefix(prefix.subarray(0, readAt(fd, prefix, 0)), size);
+      const json = new Uint8Array(length);
+      readExact(fd, json, PREFIX);
+      const header = parseHeader(json, checksum, size);
       const read = (name: keyof Header["sections"]) => {
         const [offset, len] = header.sections[name];
         const out = new Uint8Array(len);
-        if (len) readSync(fd, out, 0, len, offset);
+        readExact(fd, out, offset);
         return out;
       };
       const docs = documents(header, read);
@@ -238,7 +265,10 @@ export class VectorFile {
   }
 
   static fromBytes(bytes: Uint8Array): VectorFile {
-    const header = parseHeader(bytes, bytes.byteLength);
+    const { length, checksum } = parsePrefix(bytes, bytes.byteLength);
+    const header = parseHeader(bytes.subarray(PREFIX, PREFIX + length), checksum, bytes.byteLength);
+    // Typed views need aligned memory; mappings and fresh buffers always have it.
+    if (bytes.byteOffset % 4) bytes = bytes.slice();
     const read = (name: keyof Header["sections"]) => {
       const [offset, length] = header.sections[name];
       return bytes.subarray(offset, offset + length);
@@ -249,21 +279,44 @@ export class VectorFile {
     return new VectorFile(header, bytes, undefined, docs, norms);
   }
 
-  /** Recomputes the checksum over the whole body. */
+  /**
+   * Recomputes the checksum over every byte of the file. Mapped and in-memory files hash their bytes;
+   * buffered files read their open descriptor in bounded blocks. `path` is read only when the file has
+   * neither, after `close`.
+   */
   verifyChecksum(path?: string): boolean {
     const hasher = new Bun.CryptoHasher("sha256");
-    const start = this.header.sections.vectors[0];
-    if (this.bytes) hasher.update(this.bytes.subarray(start));
-    else hasher.update(readFileSync(path!).subarray(start));
+    if (this.bytes) {
+      hasher.update(this.bytes.subarray(0, CHECKSUM_AT));
+      hasher.update(ZERO_CHECKSUM);
+      hasher.update(this.bytes.subarray(PREFIX));
+    } else {
+      if (this.fd === undefined && path === undefined) throw new Error("The semantic index file is closed");
+      const fd = this.fd ?? openSync(path!, "r");
+      try {
+        const prefix = new Uint8Array(PREFIX);
+        readExact(fd, prefix, 0);
+        prefix.fill(0, CHECKSUM_AT);
+        hasher.update(prefix);
+        const block = new Uint8Array(Math.max(1, Math.min(BLOCK, fstatSync(fd).size - PREFIX)));
+        for (let position = PREFIX, n; (n = readAt(fd, block, position)) > 0; position += n) hasher.update(block.subarray(0, n));
+      } catch (error) {
+        if (error instanceof InvalidIndex) return false;
+        throw error;
+      } finally {
+        if (fd !== this.fd) closeSync(fd);
+      }
+    }
     return hasher.digest("hex") === this.header.checksum;
   }
 
   rowBytes(row: number): Uint8Array {
+    if (!Number.isInteger(row) || row < 0 || row >= this.header.rows) throw new RangeError(`Row ${row} is outside the index`);
     const width = this.header.dimensions * bytesPer[this.header.precision];
     const [offset] = this.header.sections.vectors;
     if (this.bytes) return this.bytes.subarray(offset + row * width, offset + (row + 1) * width);
     const out = new Uint8Array(width);
-    readSync(this.fd!, out, 0, width, offset + row * width);
+    readExact(this.fd!, out, offset + row * width);
     return out;
   }
 
@@ -285,13 +338,18 @@ export class VectorFile {
   score(query: Float32Array, rows: Int32Array): Float32Array {
     const { dimensions, precision } = this.header;
     if (query.length !== dimensions) throw new Error(`Query has ${query.length} dimensions, the index ${dimensions}`);
+    for (let i = 0; i < rows.length; i++) {
+      if (rows[i] < 0 || rows[i] >= this.header.rows || (i && rows[i] <= rows[i - 1])) {
+        throw new RangeError("Scored rows must be ascending, unique and inside the index");
+      }
+    }
     const out = new Float32Array(rows.length);
     if (this.vectors) {
       scoreRows(this.vectors, 0, precision, dimensions, query, rows, 0, rows.length, this.norms, out);
       return out;
     }
     const width = dimensions * bytesPer[precision];
-    const blockRows = Math.max(1, Math.floor((4 << 20) / width));
+    const blockRows = Math.max(1, Math.floor(BLOCK / width));
     const block = new Uint8Array(blockRows * width);
     const Type = { int8: Int8Array, fp16: Float16Array, fp32: Float32Array }[precision];
     const view = new Type(block.buffer, 0, blockRows * dimensions);
@@ -299,7 +357,7 @@ export class VectorFile {
     for (let i = 0; i < rows.length;) {
       const first = rows[i];
       const count = Math.min(blockRows, this.header.rows - first);
-      readSync(this.fd!, block, 0, count * width, offset + first * width);
+      readExact(this.fd!, block.subarray(0, count * width), offset + first * width);
       let j = i;
       while (j < rows.length && rows[j] < first + count) j++;
       scoreRows(view, first, precision, dimensions, query, rows, i, j, this.norms, out);
@@ -357,45 +415,73 @@ function scoreInt8(m: Int8Array, base: number, d: number, q: Float32Array, rows:
   }
 }
 
-function parseHeader(bytes: Uint8Array, size: number): Header {
+/** Checks the fixed prefix of a file of `size` bytes; `bytes` may be shorter than the prefix. */
+function parsePrefix(bytes: Uint8Array, size: number): { length: number; checksum: string } {
   if (!littleEndian) throw new InvalidIndex("Semantic indexes need a little-endian CPU");
-  if (bytes.byteLength < 16 || new TextDecoder().decode(bytes.subarray(0, 8)) !== MAGIC) throw new InvalidIndex("Not a semantic index file");
-  const view = new DataView(bytes.buffer, bytes.byteOffset, 16);
-  if (view.getUint32(8, true) !== FORMAT) throw new InvalidIndex(`Unsupported semantic index format ${view.getUint32(8, true)}`);
+  if (bytes.byteLength < 12 || new TextDecoder().decode(bytes.subarray(0, 8)) !== MAGIC) throw new InvalidIndex("Not a semantic index file");
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const format = view.getUint32(8, true);
+  if (format !== FORMAT) throw new InvalidIndex(`Unsupported semantic index format ${format}`);
+  if (bytes.byteLength < PREFIX || size < PREFIX) throw new InvalidIndex("The semantic index is truncated");
   const length = view.getUint32(12, true);
-  if (16 + length > bytes.byteLength) throw new InvalidIndex("The semantic index header is damaged");
-  let header: Header;
-  try { header = JSON.parse(new TextDecoder().decode(bytes.subarray(16, 16 + length))); } catch {
+  if (PREFIX + length > size) throw new InvalidIndex("The semantic index header is damaged");
+  return { length, checksum: Buffer.from(bytes.buffer, bytes.byteOffset + CHECKSUM_AT, PREFIX - CHECKSUM_AT).toString("hex") };
+}
+
+const isCount = (x: unknown): x is number => Number.isSafeInteger(x) && (x as number) >= 0;
+
+/**
+ * Validates the JSON header of a file of `size` bytes: field types, and sections in their fixed order,
+ * aligned, after the header, packed as written and ending exactly at the end of the file.
+ */
+function parseHeader(json: Uint8Array, checksum: string, size: number): Header {
+  let raw: Record<string, unknown>;
+  try { raw = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(json)); } catch {
     throw new InvalidIndex("The semantic index header is damaged");
   }
-  const { precision, dimensions, rows, sections } = header;
-  if (header.format !== FORMAT || header.byteOrder !== "little" || !(precision in bytesPer)
-    || !Number.isInteger(dimensions) || dimensions < 1 || !Number.isInteger(rows) || rows < 0 || !Array.isArray(header.sessionIds)) {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new InvalidIndex("The semantic index header is damaged");
+  const { precision, dimensions, rows, sessionIds, sections } = raw;
+  if (raw.format !== FORMAT || raw.byteOrder !== "little" || typeof precision !== "string" || !Object.hasOwn(bytesPer, precision)
+    || !isCount(dimensions) || dimensions < 1 || !isCount(rows) || rows > 2 ** 31 - 1
+    || typeof raw.profileHash !== "string" || typeof raw.archive !== "string" || !isCount(raw.projection) || !isCount(raw.generation)
+    || typeof raw.created !== "number" || !Number.isFinite(raw.created)
+    || (raw.textDigest !== undefined && typeof raw.textDigest !== "string")
+    || !Array.isArray(sessionIds) || !sessionIds.every(id => typeof id === "string")
+    || typeof sections !== "object" || sections === null) {
     throw new InvalidIndex("The semantic index header is invalid");
   }
+  const p = precision as Precision;
   const expect: Record<keyof Header["sections"], number | null> = {
-    vectors: rows * dimensions * bytesPer[precision], norms: precision === "int8" ? rows * 4 : 0,
+    vectors: rows * dimensions * bytesPer[p], norms: p === "int8" ? rows * 4 : 0,
     factKeys: null, factRows: null, sessionKeys: null, sessionRows: null,
   };
-  for (const name of Object.keys(expect) as (keyof Header["sections"])[]) {
-    const section = sections?.[name];
-    if (!Array.isArray(section)) throw new InvalidIndex(`The semantic index lacks its ${name} section`);
+  const placed = {} as Header["sections"];
+  let end = PREFIX + json.byteLength;
+  for (const [i, name] of sectionNames.entries()) {
+    const section = (sections as Record<string, unknown>)[name];
+    if (!Array.isArray(section) || section.length !== 2) throw new InvalidIndex(`The semantic index lacks its ${name} section`);
     const [offset, len] = section;
-    if (offset % ALIGN || offset + len > size || len < 0 || (expect[name] !== null && len !== expect[name]) || (expect[name] === null && len % 4)) {
+    if (!isCount(offset) || !isCount(len) || offset % ALIGN || offset < end || (i && offset !== pad(end)) || offset + len > size
+      || (expect[name] !== null && len !== expect[name]) || (expect[name] === null && len % 4)) {
       throw new InvalidIndex(`The semantic index ${name} section is damaged or truncated`);
     }
+    placed[name] = [offset, len];
+    end = offset + len;
   }
-  if (sections.factKeys[1] !== sections.factRows[1] || sections.sessionKeys[1] !== sections.sessionRows[1]) {
+  if (end !== size) throw new InvalidIndex("The semantic index has bytes past its last section");
+  if (placed.factKeys[1] !== placed.factRows[1] || placed.sessionKeys[1] !== placed.sessionRows[1]) {
     throw new InvalidIndex("The semantic index document table is damaged");
   }
-  return header;
+  return {
+    format: FORMAT, byteOrder: "little", precision: p, dimensions, rows, profileHash: raw.profileHash, archive: raw.archive,
+    projection: raw.projection, generation: raw.generation, created: raw.created, textDigest: raw.textDigest,
+    sessionIds: sessionIds as string[], sections: placed, checksum,
+  };
 }
 
 function documents(header: Header, read: (name: keyof Header["sections"]) => Uint8Array): Documents {
   const ints = (name: keyof Header["sections"]) => {
-    const raw = read(name);
-    // Copy when unaligned (never for files written here) so typed views stay valid.
-    const bytes = raw.byteOffset % 4 ? raw.slice() : raw;
+    const bytes = read(name);
     return new Int32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4);
   };
   const docs: Documents = {

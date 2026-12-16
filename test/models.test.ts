@@ -1,0 +1,224 @@
+import { describe, expect, test } from "bun:test";
+import type { Api, AssistantMessage, Model } from "@oh-my-pi/pi-ai";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { ModelId, type ModelPlan, Selector } from "../src/domain";
+import {
+	type CompletionRequest,
+	createComplete,
+	type ModelBackend,
+	ModelCompletionError,
+	ModelPlanError,
+	openModelWith,
+	resolveCandidates,
+} from "../src/models";
+
+function model(provider: string, id: string): Model<Api> {
+	return {
+		id,
+		name: id,
+		provider,
+		api: "openai-completions",
+		baseUrl: "http://127.0.0.1:9",
+		reasoning: false,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 128_000,
+		maxTokens: 8_192,
+	} as unknown as Model<Api>;
+}
+
+const opus = model("anthropic", "claude-opus-4-8");
+const haiku = model("anthropic", "claude-haiku-4-5");
+const flash = model("google", "gemini-3.5-flash");
+const local = model("ollama", "qwen3");
+
+function reply(text: string, stopReason: AssistantMessage["stopReason"] = "stop", errorMessage?: string) {
+	return { role: "assistant", content: [{ type: "text", text }], stopReason, errorMessage } as AssistantMessage;
+}
+
+type Send = (model: Model<Api>, request: CompletionRequest) => Promise<AssistantMessage | undefined>;
+
+function fakeBackend(
+	overrides: Record<string, unknown>,
+	available: Model<Api>[],
+	options: { catalog?: Model<Api>[]; send?: Send } = {},
+) {
+	const catalog = [...available, ...(options.catalog ?? [])];
+	const backend = {
+		closed: 0,
+		sent: [] as { model: string; request: CompletionRequest }[],
+		settings: Settings.isolated(overrides),
+		pool: () => available,
+		find: (provider: string, id: string) => catalog.find(m => m.provider === provider && m.id === id),
+		async send(m: Model<Api>, request: CompletionRequest) {
+			backend.sent.push({ model: `${m.provider}/${m.id}`, request });
+			return options.send ? options.send(m, request) : reply(`from ${m.id}`);
+		},
+		close() {
+			backend.closed++;
+		},
+	} satisfies ModelBackend & Record<string, unknown>;
+	return backend;
+}
+
+const plan = (primary: string, ...fallbacks: string[]): ModelPlan => ({
+	model: Selector.parse(primary),
+	fallbacks: fallbacks.map(s => Selector.parse(s)),
+});
+
+const ids = (p: ModelPlan, backend: ModelBackend) => resolveCandidates(p, backend).map((c): string => c.id);
+
+describe("resolveCandidates", () => {
+	test("an unconfigured @smol uses its built-in defaults, never the inherited default model", () => {
+		const backend = fakeBackend({ modelRoles: { default: "anthropic/claude-opus-4-8" } }, [opus, haiku]);
+		expect(ids(plan("@smol"), backend)).toEqual(["anthropic/claude-haiku-4-5"]);
+	});
+
+	test("an unconfigured @smol with only the default model available fails instead of using it", () => {
+		const backend = fakeBackend({ modelRoles: { default: "anthropic/claude-opus-4-8" } }, [opus]);
+		expect(() => resolveCandidates(plan("@smol"), backend)).toThrow(ModelPlanError);
+		expect(() => resolveCandidates(plan("@smol"), backend)).toThrow(/list @default to allow it/);
+	});
+
+	test("an explicit @default fallback admits the default model after the role chain", () => {
+		const backend = fakeBackend({ modelRoles: { default: "anthropic/claude-opus-4-8" } }, [opus, haiku]);
+		expect(ids(plan("@smol", "@default"), backend)).toEqual(["anthropic/claude-haiku-4-5", "anthropic/claude-opus-4-8"]);
+	});
+
+	test("an unconfigured @tiny falling back through unconfigured @smol never reaches the default model", () => {
+		const backend = fakeBackend({ modelRoles: { default: "anthropic/claude-opus-4-8" } }, [opus]);
+		expect(() => resolveCandidates(plan("@tiny"), backend)).toThrow(ModelPlanError);
+	});
+
+	test("an unconfigured @tiny follows a configured @smol", () => {
+		const backend = fakeBackend({ modelRoles: { smol: "google/gemini-3.5-flash" } }, [haiku, flash]);
+		expect(ids(plan("@tiny"), backend)[0]).toBe("google/gemini-3.5-flash");
+	});
+
+	test("non-text kind roles are rejected", () => {
+		const backend = fakeBackend({}, [haiku]);
+		expect(() => resolveCandidates(plan("@image"), backend)).toThrow(/@image is a non-text model role/);
+	});
+
+	test("a configured role runs its configured value, then its retry chain, then plan fallbacks, without duplicates", () => {
+		const backend = fakeBackend(
+			{
+				modelRoles: { smol: "google/gemini-3.5-flash", default: "anthropic/claude-opus-4-8" },
+				"retry.fallbackChains": { smol: ["anthropic/claude-haiku-4-5", "google/gemini-3.5-flash"] },
+			},
+			[opus, haiku, flash, local],
+		);
+		expect(ids(plan("@smol", "anthropic/claude-haiku-4-5", "ollama/qwen3"), backend)).toEqual([
+			"google/gemini-3.5-flash",
+			"anthropic/claude-haiku-4-5",
+			"ollama/qwen3",
+		]);
+	});
+
+	test("a configured role that names @default resolves to the default model", () => {
+		const backend = fakeBackend(
+			{ modelRoles: { smol: "@default", default: "anthropic/claude-opus-4-8" }, "retry.fallbackChains": { smol: [] } },
+			[opus, haiku],
+		);
+		expect(ids(plan("@smol"), backend)).toEqual(["anthropic/claude-opus-4-8"]);
+	});
+
+	test("a provider/model selector is never read as a role alias or fuzzy pattern", () => {
+		const backend = fakeBackend({ modelRoles: { smol: "anthropic/claude-haiku-4-5" } }, [haiku]);
+		expect(() => resolveCandidates(plan("pi/smol"), backend)).toThrow(/pi\/smol is not in the OMP model catalog/);
+		expect(() => resolveCandidates(plan("anthropic/claude-haiku"), backend)).toThrow(ModelPlanError);
+		expect(ids(plan("anthropic/claude-haiku-4-5"), backend)).toEqual(["anthropic/claude-haiku-4-5"]);
+	});
+
+	test("an unknown role is rejected rather than matched against model ids", () => {
+		const backend = fakeBackend({}, [local]);
+		expect(() => resolveCandidates(plan("@qwen3"), backend)).toThrow(/@qwen3 is not a built-in OMP role/);
+	});
+
+	test("a catalog model without credentials is reported as such, and later fallbacks still resolve", () => {
+		const backend = fakeBackend({}, [haiku], { catalog: [opus] });
+		expect(() => resolveCandidates(plan("anthropic/claude-opus-4-8"), backend)).toThrow(/has no configured credentials/);
+		expect(ids(plan("anthropic/claude-opus-4-8", "anthropic/claude-haiku-4-5"), backend)).toEqual([
+			"anthropic/claude-haiku-4-5",
+		]);
+	});
+});
+
+describe("createComplete", () => {
+	// A fake AWS access-key shape, assembled so it never appears literally in the source.
+	const token = ["AKIA", "Q7XK2M9PZ4TB8WLR"].join("");
+
+	test("falls through missing credentials, provider errors, truncation and empty replies in order", async () => {
+		const outcomes: Record<string, AssistantMessage | undefined> = {
+			"claude-opus-4-8": undefined,
+			"claude-haiku-4-5": reply("", "error", "429 rate limited"),
+			"gemini-3.5-flash": reply("partial", "length"),
+			qwen3: reply("  summary  "),
+		};
+		const backend = fakeBackend({}, [opus, haiku, flash, local], { send: async m => outcomes[m.id] });
+		const candidates = resolveCandidates(
+			plan("anthropic/claude-opus-4-8", "anthropic/claude-haiku-4-5", "google/gemini-3.5-flash", "ollama/qwen3"),
+			backend,
+		);
+		const result = await createComplete(candidates, backend)("sys", "in");
+		expect(result).toEqual({ text: "summary", model: ModelId.parse("ollama/qwen3") });
+		expect(backend.sent.map(s => s.model)).toEqual([
+			"anthropic/claude-opus-4-8",
+			"anthropic/claude-haiku-4-5",
+			"google/gemini-3.5-flash",
+			"ollama/qwen3",
+		]);
+	});
+
+	test("sends only the caller's system and input, with recognizable credentials redacted", async () => {
+		const backend = fakeBackend({}, [haiku]);
+		const complete = createComplete(resolveCandidates(plan("anthropic/claude-haiku-4-5"), backend), backend);
+		await complete(`system ${token}`, `user pasted ${token} here`);
+		const [{ request }] = backend.sent;
+		expect(Object.keys(request).sort()).toEqual(["input", "system", "thinkingLevel"]);
+		expect(request.system).not.toContain(token);
+		expect(request.input).not.toContain(token);
+		expect(request.input).toStartWith("user pasted ");
+		expect(request.input).toEndWith(" here");
+	});
+
+	test("reports every failed attempt without leaking credentials from provider errors", async () => {
+		const backend = fakeBackend({}, [haiku, flash], {
+			send: async m => {
+				if (m.id === "gemini-3.5-flash") throw new Error(`bad key ${token}`);
+				return reply("", "error", `401 invalid ${token}`);
+			},
+		});
+		const complete = createComplete(
+			resolveCandidates(plan("anthropic/claude-haiku-4-5", "google/gemini-3.5-flash"), backend),
+			backend,
+		);
+		const error = await complete("s", "i").then(
+			() => undefined,
+			e => e,
+		);
+		expect(error).toBeInstanceOf(ModelCompletionError);
+		expect((error as ModelCompletionError).attempts.map((a): string => a.model)).toEqual([
+			"anthropic/claude-haiku-4-5",
+			"google/gemini-3.5-flash",
+		]);
+		expect((error as Error).message).not.toContain(token);
+		expect((error as Error).message).toContain("401 invalid");
+	});
+
+	test("an aborted reply stops the chain", async () => {
+		const backend = fakeBackend({}, [haiku, flash], { send: async () => reply("", "aborted") });
+		const complete = createComplete(
+			resolveCandidates(plan("anthropic/claude-haiku-4-5", "google/gemini-3.5-flash"), backend),
+			backend,
+		);
+		await expect(complete("s", "i")).rejects.toThrow(/aborted/);
+		expect(backend.sent).toHaveLength(1);
+	});
+});
+
+test("openModelWith closes the backend when the plan cannot resolve", async () => {
+	const backend = fakeBackend({}, []);
+	await expect(openModelWith(plan("@smol"), backend)).rejects.toThrow(ModelPlanError);
+	expect(backend.closed).toBe(1);
+});

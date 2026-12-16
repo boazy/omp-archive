@@ -1,0 +1,321 @@
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { type Api, type AssistantMessage, completeSimple, type Model, retryTransientCompletion } from "@oh-my-pi/pi-ai";
+import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import {
+	disabledProviderIds,
+	formatModelStringWithRouting,
+	resolveModelOverride,
+	resolveModelRoleValue,
+	rolePriorityDefaults,
+} from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import { isKindRole, MODEL_ROLE_IDS, roleCandidatePool } from "@oh-my-pi/pi-coding-agent/config/model-roles";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { detectPastedSecrets } from "@oh-my-pi/pi-coding-agent/secrets/detect";
+import { discoverSessionAuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-broker-config";
+import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
+import {
+	concreteThinkingLevel,
+	shouldDisableReasoning,
+	toReasoningEffort,
+} from "@oh-my-pi/pi-coding-agent/thinking/levels";
+import { type Complete, ModelId, type ModelPlan, type Selector } from "./domain";
+
+export interface ModelClient {
+	complete: Complete;
+	close: () => void | Promise<void>;
+}
+
+/** An OMP model role name (`smol` for `@smol`). */
+export type RoleId = string & { readonly __brand: "RoleId" };
+
+export type ParsedSelector = { kind: "role"; role: RoleId } | { kind: "model"; selector: Selector };
+
+/** `@role` names a role; anything else is an explicit `provider/model[:level]`, never read as a role alias. */
+export function parseSelector(selector: Selector): ParsedSelector {
+	return selector.startsWith("@")
+		? { kind: "role", role: selector.slice(1) as RoleId }
+		: { kind: "model", selector };
+}
+
+type ThinkingLevel = Parameters<typeof concreteThinkingLevel>[0];
+
+export interface Candidate {
+	model: Model<Api>;
+	id: ModelId;
+	thinkingLevel?: ThinkingLevel;
+	/** The plan entry that produced this candidate. */
+	source: Selector;
+}
+
+export interface CompletionRequest {
+	system: string;
+	input: string;
+	thinkingLevel?: ThinkingLevel;
+}
+
+/** The OMP surface the client runs on; the SDK one in production, a fake in tests. */
+export interface ModelBackend {
+	readonly settings: Settings;
+	/** Available models a role may use, or every available model when `role` is undefined. */
+	pool(role?: RoleId): readonly Model<Api>[];
+	/** Catalog lookup regardless of credentials, for diagnostics only. */
+	find(provider: string, id: string): Model<Api> | undefined;
+	/** Runs one completion; `undefined` when the model has no usable credential. */
+	send(model: Model<Api>, request: CompletionRequest): Promise<AssistantMessage | undefined>;
+	close(): void | Promise<void>;
+}
+
+export class ModelPlanError extends Error {
+	override name = "ModelPlanError";
+}
+
+export class ModelCompletionError extends Error {
+	override name = "ModelCompletionError";
+	constructor(readonly attempts: readonly { model: ModelId; reason: string }[]) {
+		super(
+			attempts.length === 0
+				? "No model candidates to try"
+				: `Every model failed:\n${attempts.map(a => `  ${a.model}: ${a.reason}`).join("\n")}`,
+		);
+	}
+}
+
+/** Replaces credentials the OMP secret detector recognizes. */
+export function redactCredentials(text: string): string {
+	const spans = detectPastedSecrets(text).toSorted((a, b) => a.start - b.start);
+	if (spans.length === 0) return text;
+	let out = "";
+	let cursor = 0;
+	for (const span of spans) {
+		if (span.start < cursor) continue;
+		out += `${text.slice(cursor, span.start)}[REDACTED:${span.label}]`;
+		cursor = span.end;
+	}
+	return out + text.slice(cursor);
+}
+
+const MAX_REASON_CHARS = 300;
+
+function reasonText(raw: unknown): string {
+	const text = raw instanceof Error ? raw.message : typeof raw === "string" ? raw : String(raw);
+	const line = redactCredentials(text.replace(/\s+/g, " ").trim()) || "unknown error";
+	return line.length > MAX_REASON_CHARS ? `${line.slice(0, MAX_REASON_CHARS)}…` : line;
+}
+
+function isTextModel(model: Model<Api>): boolean {
+	const kind = model.kind ?? "chat";
+	return kind === "chat" || kind === "tiny";
+}
+
+function isKnownRole(role: RoleId, settings: Settings): boolean {
+	return MODEL_ROLE_IDS.some(id => id === role) || settings.getModelRole(role) !== undefined;
+}
+
+/**
+ * The role's attempt order, as OMP's `resolveRoleChain`: its configured value (else its alias), then
+ * `retry.fallbackChains.<role>` (else the role's built-in priority list). Implicit steps — an
+ * unconfigured primary and the built-in list — resolve with the `default` role hidden, so neither OMP's
+ * default-model inheritance (unconfigured `smol`/`slow`) nor a built-in `@default` entry can promote the
+ * premium default model. Configured values and `@default` itself resolve unchanged.
+ */
+function roleCandidates(role: RoleId, source: Selector, backend: ModelBackend): Candidate[] {
+	const { settings } = backend;
+	const configured = settings.getModelRole(role)?.trim();
+	const chain = cfgRetryFallbackChains.get(settings)[role];
+	const explicitRole = role === "default" || Boolean(configured);
+	const steps = [
+		{ selector: configured || `@${role}`, explicit: explicitRole },
+		...(Array.isArray(chain)
+			? chain.map(selector => ({ selector, explicit: true }))
+			: rolePriorityDefaults(role).map(selector => ({ selector, explicit: false }))),
+	];
+	const withoutDefault = {
+		getModelRole: (name: string) => (name === "default" ? undefined : settings.getModelRole(name)),
+	};
+	const pool = backend.pool(role).filter(isTextModel);
+	const candidates: Candidate[] = [];
+	for (const { selector, explicit } of steps) {
+		const resolved = resolveModelRoleValue(selector, pool, {
+			settings,
+			roleLookup: explicit ? settings : withoutDefault,
+		});
+		if (resolved.model) candidates.push(candidate(resolved.model, source, resolved.thinkingLevel));
+	}
+	return candidates;
+}
+
+function explicitCandidate(selector: Selector, backend: ModelBackend): Candidate | undefined {
+	const pool = backend.pool().filter(isTextModel);
+	const resolved = resolveModelOverride([selector], { getAvailable: () => pool }, backend.settings, {
+		exactOnly: true,
+	});
+	return resolved.model ? candidate(resolved.model, selector, resolved.thinkingLevel) : undefined;
+}
+
+function candidate(model: Model<Api>, source: Selector, thinkingLevel: ThinkingLevel): Candidate {
+	const result: Candidate = { model, id: ModelId.parse(formatModelStringWithRouting(model)), source };
+	if (thinkingLevel !== undefined) result.thinkingLevel = thinkingLevel;
+	return result;
+}
+
+function unresolvedReason(entry: ParsedSelector, backend: ModelBackend): string {
+	if (entry.kind === "role") {
+		const { role } = entry;
+		if (!isKnownRole(role, backend.settings)) {
+			return `@${role} is not a built-in OMP role and modelRoles.${role} is not configured`;
+		}
+		if (isKindRole(role)) return `@${role} is a non-text model role`;
+		return `@${role} matched no available text model; configure modelRoles.${role} or retry.fallbackChains.${role}, or log in to a provider serving its defaults (the default model is never used implicitly; list @default to allow it)`;
+	}
+	const slash = entry.selector.indexOf("/");
+	const provider = entry.selector.slice(0, slash);
+	const id = entry.selector.slice(slash + 1);
+	const known = backend.find(provider, id) ?? backend.find(provider, id.replace(/:[^:/]*$/, ""));
+	if (!known) return `${entry.selector} is not in the OMP model catalog`;
+	if (!isTextModel(known)) return `${entry.selector} is not a text model`;
+	return `${entry.selector} has no configured credentials, or provider ${provider} is disabled`;
+}
+
+/** Ordered, de-duplicated candidates for the plan: the primary's chain, then each fallback's. */
+export function resolveCandidates(plan: ModelPlan, backend: ModelBackend): Candidate[] {
+	const seen = new Set<string>();
+	const candidates: Candidate[] = [];
+	const misses: string[] = [];
+	for (const source of [plan.model, ...plan.fallbacks]) {
+		const entry = parseSelector(source);
+		const found =
+			entry.kind === "role"
+				? isKnownRole(entry.role, backend.settings) && !isKindRole(entry.role)
+					? roleCandidates(entry.role, source, backend)
+					: []
+				: [explicitCandidate(source, backend)].filter(c => c !== undefined);
+		if (found.length === 0) misses.push(unresolvedReason(entry, backend));
+		for (const c of found) {
+			if (seen.has(c.id)) continue;
+			seen.add(c.id);
+			candidates.push(c);
+		}
+	}
+	if (candidates.length === 0) {
+		throw new ModelPlanError(`No usable model for ${plan.model}:\n${misses.map(m => `  ${m}`).join("\n")}`);
+	}
+	return candidates;
+}
+
+function responseText(message: AssistantMessage): string {
+	let text = "";
+	for (const block of message.content) if (block.type === "text") text += block.text;
+	return text.trim();
+}
+
+/** Tries each candidate in order until one returns text; only `system` and `input` are sent. */
+export function createComplete(candidates: readonly Candidate[], backend: ModelBackend): Complete {
+	return async (system, input) => {
+		const request = { system: redactCredentials(system), input: redactCredentials(input) };
+		const attempts: { model: ModelId; reason: string }[] = [];
+		for (const c of candidates) {
+			let response: AssistantMessage | undefined;
+			try {
+				response = await backend.send(c.model, { ...request, thinkingLevel: c.thinkingLevel });
+			} catch (error) {
+				attempts.push({ model: c.id, reason: reasonText(error) });
+				continue;
+			}
+			if (!response) {
+				attempts.push({ model: c.id, reason: "no usable credential" });
+				continue;
+			}
+			if (response.stopReason === "aborted") throw new Error(`Completion aborted on ${c.id}`);
+			if (response.stopReason === "error") {
+				attempts.push({ model: c.id, reason: reasonText(response.errorMessage ?? "provider error") });
+				continue;
+			}
+			if (response.stopReason === "length") {
+				attempts.push({ model: c.id, reason: "response truncated at the output token limit" });
+				continue;
+			}
+			const text = responseText(response);
+			if (!text) {
+				attempts.push({ model: c.id, reason: "empty response" });
+				continue;
+			}
+			return { text, model: c.id };
+		}
+		throw new ModelCompletionError(attempts);
+	};
+}
+
+/** Resolves the plan on `backend`; closes the backend when the plan cannot resolve. */
+export async function openModelWith(plan: ModelPlan, backend: ModelBackend): Promise<ModelClient> {
+	let candidates: Candidate[];
+	try {
+		candidates = resolveCandidates(plan, backend);
+	} catch (error) {
+		await backend.close();
+		throw error;
+	}
+	return { complete: createComplete(candidates, backend), close: () => backend.close() };
+}
+
+/**
+ * OMP global settings only: an empty scratch directory stands in for the cwd so no project config is
+ * read, and the grant-authority view drops every project layer.
+ */
+async function loadGlobalSettings(): Promise<Settings> {
+	const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "omp-archive-"));
+	try {
+		return (await Settings.loadReadOnly({ cwd: scratch })).grantAuthority();
+	} finally {
+		fs.rmSync(scratch, { recursive: true, force: true });
+	}
+}
+
+async function openSdkBackend(): Promise<ModelBackend> {
+	const settings = await loadGlobalSettings();
+	const authStorage = await discoverSessionAuthStorage(undefined, { settings });
+	try {
+		const registry = new ModelRegistry(authStorage, undefined, { settings });
+		await registry.refresh("online-if-uncached");
+		const disabled = disabledProviderIds(settings);
+		const enabled = (models: Model<Api>[]) => models.filter(model => !disabled.has(model.provider));
+		return {
+			settings,
+			pool: role => enabled(role === undefined ? registry.getAvailable("all") : roleCandidatePool(role, settings, registry)),
+			find: (provider, id) => registry.find(provider, id),
+			async send(model, { system, input, thinkingLevel }) {
+				if (!(await registry.getApiKey(model))) return undefined;
+				const level = concreteThinkingLevel(thinkingLevel);
+				return withCredentialRedaction(true, () =>
+					retryTransientCompletion(
+						() =>
+							completeSimple(
+								model,
+								{
+									systemPrompt: system ? [system] : [],
+									messages: [{ role: "user", content: input, timestamp: Date.now() }],
+								},
+								{
+									apiKey: registry.resolver(model),
+									reasoning: toReasoningEffort(level),
+									disableReasoning: shouldDisableReasoning(level) || undefined,
+								},
+							),
+						{ provider: model.provider },
+					),
+				);
+			},
+			close: () => authStorage.close(),
+		};
+	} catch (error) {
+		authStorage.close();
+		throw error;
+	}
+}
+
+/** Opens a text-completion client for `plan` over OMP's global settings, model registry, and credentials. */
+export async function openModel(plan: ModelPlan): Promise<ModelClient> {
+	return openModelWith(plan, await openSdkBackend());
+}

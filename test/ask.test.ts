@@ -2,7 +2,8 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ask, type AskDeps, type AskRequest, type Classification, type JudgeEvaluator, type LlmEvaluator, questionTerms } from "../src/ask";
+import { Database } from "bun:sqlite";
+import { ask, type AskDeps, type AskRequest, type Classification, type JudgeEvaluator, type LlmEvaluator, questionTerms, RunBudget } from "../src/ask";
 import { SearchCache } from "../src/cache";
 import { Settings } from "../src/config";
 import { renderQuery } from "../src/display";
@@ -42,24 +43,27 @@ const priced: Pricing = { model, known: true, input: 0.1, output: 0.1 };
 /** Fake evaluators: "chosen" is direct, "maybe" an alternative, everything else irrelevant. */
 function fakes(options: { pricing?: Pricing[]; costPerCall?: number; approve?: boolean; cache?: SearchCache; failIds?: string[];
   /** Provider attempts per judgment: earlier ones fail and bill, as a fallback chain does. */
-  attempts?: number; deferBilling?: boolean } = {}) {
-  const calls = { llm: 0, judge: 0, attempts: 0, opened: [] as string[], prompts: [] as string[], maxInFlight: 0 };
+  attempts?: number; deferBilling?: boolean;
+  /** The model that answers; the first priced model by default. */
+  answeredBy?: ModelId; runBudget?: RunBudget } = {}) {
+  const calls = { llm: 0, judge: 0, attempts: 0, confirms: 0, opened: [] as string[], prompts: [] as string[], maxInFlight: 0 };
+  const answering = options.answeredBy ?? options.pricing?.[0]?.model ?? model;
   let inFlight = 0;
   const classify = (content: string): Classification => content.includes("chosen") ? "direct" : content.includes("maybe") ? "alternative" : "irrelevant";
   const usage = { input: 0, output: 0, cost: 0 };
   const llm: LlmEvaluator = {
     pricing: options.pricing ?? [priced], usage,
     async complete(_, input, decode, gate) {
-      gate?.admit();
+      gate?.admit(answering);
       calls.llm++;
       calls.prompts.push(input);
       usage.input += 100;
       usage.cost += options.costPerCall ?? 0;
-      gate?.record(options.costPerCall ?? 0);
+      gate?.record(options.costPerCall ?? 0, answering);
       const { facts } = JSON.parse(input) as { facts: { id: string; content: string }[] };
       const results = facts.filter(f => classify(f.content) !== "irrelevant" || options.failIds?.includes(f.id))
         .map(f => ({ id: options.failIds?.includes(f.id) ? "zzz" : f.id, class: classify(f.content) }));
-      return { model, value: decode(JSON.stringify({ results })) };
+      return { model: answering, value: decode(JSON.stringify({ results })) };
     },
     close() {},
   };
@@ -76,9 +80,10 @@ function fakes(options: { pricing?: Pricing[]; costPerCall?: number; approve?: b
         if (options.deferBilling) await new Promise(resolve => setImmediate(resolve));
         inFlight--;
         usage.cost += options.costPerCall ?? 0;
-        gate.record(options.costPerCall ?? 0);
+        // As OMP's judge does: admission names no model, the billed attempt does.
+        gate.record(options.costPerCall ?? 0, answering);
       }
-      return { class: classify(fact.content), confidence: 0.9, model };
+      return { class: classify(fact.content), confidence: 0.9, model: answering };
     },
     close() {},
   };
@@ -86,7 +91,11 @@ function fakes(options: { pricing?: Pricing[]; costPerCall?: number; approve?: b
     cache: options.cache,
     llm: async () => { calls.opened.push("llm"); return llm; },
     judge: async () => { calls.opened.push("judge"); return judge; },
-    confirm: async () => options.approve ?? false,
+    confirm: async () => {
+      calls.confirms++;
+      return options.approve ?? false;
+    },
+    runBudget: options.runBudget,
   };
   return { calls, deps };
 }
@@ -196,20 +205,99 @@ describe("cost guard", () => {
   });
 
   test("16 concurrent workers with unbilled fallback attempts never commit more than the approved amount", async () => {
-    // Approval covers 1.25 times one attempt per judgment. Every judgment here needs two billed
-    // attempts (primary, then fallback), and no bill arrives until all running workers have started.
-    // Unreported costs keep their estimate. Without reservations, workers would keep starting while
-    // earlier attempts were unbilled, overshooting by up to a full round of 16.
+    // Approval covers exactly one attempt per judgment, with no margin added. Every judgment here needs
+    // two billed attempts (primary, then fallback), and no bill arrives until all running workers have
+    // started. Unreported costs keep their estimate. Without reservations, workers would keep starting
+    // while earlier attempts were unbilled, overshooting by up to a full round of 16.
     const pricey: Pricing[] = [{ model, known: true, input: 50, output: 50 }];
     const { calls, deps } = fakes({ pricing: pricey, approve: true, attempts: 2, deferBilling: true });
     const settings = Settings.parse({ search: { autoDeepLimit: 0, judge: { concurrency: 16 } } });
     const result = await ask(store, request("Which iron one?", { engine: "judge" }), settings, deps);
     expect(calls.maxInFlight).toBe(16);
-    // 100 judgments at 1.25 attempts each fit in the approval; per-fact estimates differ slightly.
-    expect(calls.attempts).toBeGreaterThan(110);
-    expect(calls.attempts).toBeLessThanOrEqual(127);
+    // 100 attempts fit in the approval; per-fact estimates differ slightly, so slightly fewer may.
+    expect(calls.attempts).toBeGreaterThan(90);
+    expect(calls.attempts).toBeLessThanOrEqual(100);
     expect(result).toMatchObject({ complete: false });
     expect(result.explain.requests).toBe(calls.attempts);
+    expect(result.explain.costUsd).toMatchObject({ reported: null, unreportedRequests: calls.attempts });
+  });
+
+  const unknown: Pricing = { model: ModelId.parse("example/unpriced"), known: false, input: 0, output: 0 };
+  const pricedFallback: Pricing = { model: ModelId.parse("example/large"), known: true, input: 50, output: 50 };
+  const free: Pricing = { model: ModelId.parse("example/free"), known: true, input: 0, output: 0 };
+
+  test("an unpriced model in the chain does not switch off the USD limit, even at maxCostUsd 0", async () => {
+    const zero = Settings.parse({ search: { autoDeepLimit: 0, maxCostUsd: 0 } });
+    const { calls, deps } = fakes({ pricing: [unknown, pricedFallback] });
+    await expect(ask(store, request("Which iron one?", { engine: "judge" }), zero, deps)).rejects.toThrow("Nothing was sent");
+    expect(calls.judge).toBe(0);
+    // Free models never need headroom.
+    const freeRun = fakes({ pricing: [free] });
+    expect((await ask(store, request("Which iron one?", { engine: "judge" }), zero, freeRun.deps)).complete).toBe(true);
+    expect(freeRun.calls.confirms).toBe(0);
+  });
+
+  test("a priced model in the chain does not switch off the unpriced candidate count", async () => {
+    const strict = Settings.parse({ search: { autoDeepLimit: 0, maxUnpricedCandidates: 50, maxCostUsd: 100 } });
+    const { calls, deps } = fakes({ pricing: [pricedFallback, unknown] });
+    await expect(ask(store, request("Which iron one?", { engine: "judge" }), strict, deps)).rejects.toThrow("maxUnpricedCandidates");
+    expect(calls.judge).toBe(0);
+  });
+
+  test("the unpriced count applies to every attempt, fallbacks included, and approval adds no margin", async () => {
+    // Approval covers each of the 100 candidates once; a second attempt per judgment uses that up halfway.
+    const strict = Settings.parse({ search: { autoDeepLimit: 0, maxUnpricedCandidates: 10, judge: { concurrency: 1 } } });
+    const { calls, deps } = fakes({ pricing: [unknown], approve: true, attempts: 2 });
+    const result = await ask(store, request("Which iron one?", { engine: "judge" }), strict, deps);
+    expect(calls.confirms).toBe(1);
+    expect(calls.attempts).toBe(100);
+    expect(result).toMatchObject({ complete: false, evaluated: 50, failed: 50 });
+    expect(result.explain.costUsd).toEqual({ reported: null, estimated: null, unreportedRequests: 100 });
+  });
+
+  test("a free model reports zero cost rather than an unknown one", async () => {
+    const result = await ask(store, request("Which brass one?"), noAutoDeep, fakes({ pricing: [free] }).deps);
+    expect(result.explain.costUsd).toEqual({ reported: 0, estimated: 0, unreportedRequests: 0 });
+  });
+});
+
+describe("shared run budget", () => {
+  const pricey: Pricing[] = [{ model, known: true, input: 50, output: 50 }];
+  const question = request("Which brass one?", { engine: "smol" });
+
+  test("approval and spending accumulate across searches that share a budget, and warm runs spend nothing", async () => {
+    const estimate = (await ask(store, question, noAutoDeep, fakes({ pricing: pricey, approve: true }).deps)).explain.costUsd.estimated!;
+    const limits = Settings.parse({ search: { autoDeepLimit: 0, maxCostUsd: estimate * 1.5 } });
+    // Alone, each search fits its own limit.
+    for (let run = 0; run < 2; run++) {
+      const alone = fakes({ pricing: pricey });
+      expect((await ask(store, question, limits, alone.deps)).complete).toBe(true);
+      expect(alone.calls.confirms).toBe(0);
+    }
+    const shared = new RunBudget(limits.search);
+    const cache = new SearchCache(":memory:");
+    const first = fakes({ pricing: pricey, runBudget: shared, cache });
+    expect((await ask(store, question, limits, first.deps)).complete).toBe(true);
+    expect(shared.spent).toBeCloseTo(estimate);
+    // A warm repeat is answered from the cache and leaves the budget alone.
+    const warm = fakes({ pricing: pricey, runBudget: shared, cache });
+    expect((await ask(store, question, limits, warm.deps)).explain.cacheHits).toBe(15);
+    expect(warm.calls.llm).toBe(0);
+    expect(shared.spent).toBeCloseTo(estimate);
+    // A second cold search would take the run past its limit, so it needs approval.
+    const declined = fakes({ pricing: pricey, runBudget: shared });
+    await expect(ask(store, question, limits, declined.deps)).rejects.toThrow("already committed");
+    expect(declined.calls.llm).toBe(0);
+    const approved = fakes({ pricing: pricey, runBudget: shared, approve: true });
+    expect((await ask(store, question, limits, approved.deps)).complete).toBe(true);
+    expect(shared.maxCostUsd).toBeCloseTo(estimate * 2);
+    expect(shared.spent).toBeCloseTo(estimate * 2);
+    cache.close();
+  });
+
+  test("a per-search cost limit cannot be combined with a shared budget", async () => {
+    const shared = new RunBudget(noAutoDeep.search);
+    await expect(ask(store, request("Which brass one?", { maxCost: 1 }), noAutoDeep, fakes({ runBudget: shared }).deps)).rejects.toThrow("RunBudget");
   });
 });
 
@@ -234,6 +322,73 @@ test("the cache answers repeats without model calls, keys on the model, and stor
   cache.close();
   const raw = readFileSync(path, "latin1");
   for (const secret of ["brass", "teapot", "Which"]) expect(raw).not.toContain(secret);
+});
+
+describe("cache attribution and expiry", () => {
+  const primary: Pricing = { model, known: true, input: 0.1, output: 0.1 };
+  const fallback: Pricing = { model: ModelId.parse("example/fallback"), known: true, input: 0.1, output: 0.1 };
+  const other: Pricing = { model: ModelId.parse("example/other"), known: true, input: 0.1, output: 0.1 };
+
+  test.each(["smol", "judge"] as const)("%s: a cached answer belongs to the model that gave it", async engine => {
+    const cache = new SearchCache(":memory:");
+    const brass = request("Which brass one?", { engine });
+    const count = (calls: { llm: number; judge: number }) => engine === "smol" ? calls.llm : calls.judge;
+    // The fallback answers; explain names it alone, not the configured chain.
+    const cold = fakes({ cache, pricing: [primary, fallback], answeredBy: fallback.model });
+    expect((await ask(store, brass, noAutoDeep, cold.deps)).explain.models).toEqual([fallback.model]);
+    // A chain without the fallback cannot reuse its answer as the primary's.
+    const primaryOnly = fakes({ cache, pricing: [primary] });
+    const fresh = await ask(store, brass, noAutoDeep, primaryOnly.deps);
+    expect(count(primaryOnly.calls)).toBeGreaterThan(0);
+    expect(fresh.explain).toMatchObject({ cacheHits: 0, models: [model] });
+    // Another chain that includes the fallback reuses it, credited to the fallback.
+    const withFallback = fakes({ cache, pricing: [other, fallback] });
+    const warm = await ask(store, brass, noAutoDeep, withFallback.deps);
+    expect(count(withFallback.calls)).toBe(0);
+    expect(warm.explain).toMatchObject({ cacheHits: 15, models: [fallback.model], requests: 0 });
+    cache.close();
+  });
+
+  test("an expired entry is deleted on read, so no later read revives it", () => {
+    const cache = new SearchCache(":memory:");
+    const day = 86_400_000;
+    cache.put("k", { class: "direct" }, 0);
+    expect(cache.get("k", 1, day / 2)).toEqual({ class: "direct" });
+    // Used at half a day, so expired once a day and a half has passed with maxAgeDays 1.
+    expect(cache.get("k", 1, 2 * day)).toBeUndefined();
+    expect(cache.get("k", 90, 2 * day)).toBeUndefined();
+    expect(cache.stats().entries).toBe(0);
+    cache.close();
+  });
+
+  test("searches honor a custom search.cache.maxAgeDays", async () => {
+    const path = join(dir, "aged.sqlite");
+    const cache = new SearchCache(path);
+    await ask(store, request("Which brass one?"), noAutoDeep, fakes({ cache }).deps);
+    const raw = new Database(path);
+    raw.run("UPDATE entries SET used = used - ?", [2 * 86_400_000]);
+    raw.close();
+    const oneDay = Settings.parse({ search: { autoDeepLimit: 0, cache: { maxAgeDays: 1 } } });
+    const expired = fakes({ cache });
+    expect((await ask(store, request("Which brass one?"), oneDay, expired.deps)).explain.cacheHits).toBe(0);
+    expect(expired.calls.llm).toBe(1);
+    cache.close();
+  });
+
+  test("a cache written in the earlier key format is emptied when opened", () => {
+    const path = join(dir, "old-format.sqlite");
+    const old = new Database(path);
+    old.exec("CREATE TABLE entries (key TEXT PRIMARY KEY, value TEXT NOT NULL, created INTEGER NOT NULL, used INTEGER NOT NULL) WITHOUT ROWID");
+    old.run("INSERT INTO entries VALUES ('k', '{}', ?, ?)", [Date.now(), Date.now()]);
+    old.close();
+    const cache = new SearchCache(path);
+    expect(cache.stats().entries).toBe(0);
+    cache.put("k", {});
+    cache.close();
+    const reopened = new SearchCache(path);
+    expect(reopened.stats().entries).toBe(1);
+    reopened.close();
+  });
 });
 
 test("question terms skip filler and keep words of any script", () => {

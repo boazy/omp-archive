@@ -5,9 +5,15 @@ import { dirname } from "node:path";
 
 /**
  * Disposable cache of search evaluations. Keys are hashes of the normalized question, the exact
- * evaluator input, the resolved model, the rubric version and parameters; values are only
+ * evaluator input, the model that answered, the rubric version and parameters; values are only
  * classifications and fact IDs, never question or fact text. Deleting the file loses nothing but time.
  */
+
+/**
+ * Bump when the meaning of keys or values changes. Opening a cache written in an older format empties
+ * it, and the format is part of every key.
+ */
+const FORMAT = 2;
 export type CachedClass = { class: string; confidence: number | null };
 
 /** Unicode form and spacing only: case, punctuation, numbers and negation keep their meaning. */
@@ -16,7 +22,7 @@ export function normalizeQuestion(question: string) {
 }
 
 export function cacheKey(parts: Record<string, unknown>) {
-  return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+  return createHash("sha256").update(JSON.stringify({ format: FORMAT, ...parts })).digest("hex");
 }
 
 export interface CacheStats {
@@ -42,11 +48,25 @@ export class SearchCache {
     this.db.exec(`PRAGMA busy_timeout=5000;
       CREATE TABLE IF NOT EXISTS entries (key TEXT PRIMARY KEY, value TEXT NOT NULL, created INTEGER NOT NULL, used INTEGER NOT NULL) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS entries_used ON entries(used);`);
+    this.db.transaction(() => {
+      const { user_version } = this.db.query<{ user_version: number }, []>("PRAGMA user_version").get()!;
+      if (user_version >= FORMAT) return;
+      this.db.run("DELETE FROM entries");
+      this.db.run(`PRAGMA user_version=${FORMAT}`);
+    }).immediate();
   }
 
-  get<T>(key: string, now = Date.now()): T | undefined {
-    const row = this.db.query<{ value: string }, [number, string]>("UPDATE entries SET used=? WHERE key=? RETURNING value").get(now, key);
-    return row ? JSON.parse(row.value) as T : undefined;
+  /**
+   * The entry, if it was used within `maxAgeDays`; reading it counts as a use. An expired entry is
+   * deleted instead, so no read revives it, whatever age a later read allows.
+   */
+  get<T>(key: string, maxAgeDays: number, now = Date.now()): T | undefined {
+    const cutoff = now - maxAgeDays * DAY_MS;
+    const row = this.db.query<{ value: string }, [number, string, number]>("UPDATE entries SET used=? WHERE key=? AND used>=? RETURNING value")
+      .get(now, key, cutoff);
+    if (row) return JSON.parse(row.value) as T;
+    this.db.run("DELETE FROM entries WHERE key=? AND used<?", [key, cutoff]);
+    return undefined;
   }
 
   put(key: string, value: unknown, now = Date.now()) {

@@ -24,12 +24,23 @@ import {
 import { type Complete, InvalidReply, ModelId, type ModelPlan, type Selector } from "./domain";
 
 /**
- * Admission for each provider attempt, fallbacks included. `admit` throws to stop before a request is
- * sent; `record` receives the cost a finished attempt reported (0 when the provider reports none).
+ * Admission for each provider request, fallbacks and retries included. `admit` throws to stop before a
+ * request is sent; `record` receives the cost a finished request reported (0 when the provider reports
+ * none). Both name the model when the caller knows it; without one the gate assumes the costliest.
  */
 export interface AttemptGate {
+	admit(model?: ModelId): void;
+	record(cost: number, model?: ModelId): void;
+}
+
+/**
+ * Admission for the extra requests a backend sends within one attempt, such as transient retries. The
+ * caller admits the first request and records the reply it receives; the backend admits each later
+ * request and records the usage of each reply that a later one replaced.
+ */
+export interface RetryGate {
 	admit(): void;
-	record(cost: number): void;
+	record(usage: AssistantMessage["usage"] | undefined): void;
 }
 
 export type GatedComplete = <T>(system: string, input: string, decode: (text: string) => T, gate?: AttemptGate) =>
@@ -102,7 +113,7 @@ export interface ModelBackend {
 	/** Catalog lookup regardless of credentials, for diagnostics only. */
 	find(provider: string, id: string): Model<Api> | undefined;
 	/** Runs one completion; `undefined` when the model has no usable credential. */
-	send(model: Model<Api>, request: CompletionRequest): Promise<AssistantMessage | undefined>;
+	send(model: Model<Api>, request: CompletionRequest, retries?: RetryGate): Promise<AssistantMessage | undefined>;
 	close(): void | Promise<void>;
 }
 
@@ -257,10 +268,32 @@ export function createComplete(candidates: readonly Candidate[], backend: ModelB
 		for (const c of candidates) {
 			let response: AssistantMessage | undefined;
 			// Outside the attempt's failure handling: a refusal ends the completion instead of trying the next model.
-			gate?.admit();
+			gate?.admit(c.id);
+			const bill = (reply: AssistantMessage["usage"] | undefined) => {
+				gate?.record(reply?.cost?.total ?? 0, c.id);
+				if (usage && reply) {
+					usage.input += reply.input;
+					usage.output += reply.output;
+					usage.cost += reply.cost?.total ?? 0;
+				}
+			};
+			const refusals: unknown[] = [];
+			const retries: RetryGate = {
+				admit() {
+					try {
+						gate?.admit(c.id);
+					} catch (error) {
+						refusals.push(error);
+						throw error;
+					}
+				},
+				record: bill,
+			};
 			try {
-				response = await backend.send(c.model, { ...request, thinkingLevel: c.thinkingLevel });
+				response = await backend.send(c.model, { ...request, thinkingLevel: c.thinkingLevel }, retries);
 			} catch (error) {
+				// A refused retry ends the completion, as a refused first request does.
+				if (refusals.length) throw refusals[0];
 				attempts.push({ model: c.id, reason: reasonText(error) });
 				continue;
 			}
@@ -268,12 +301,7 @@ export function createComplete(candidates: readonly Candidate[], backend: ModelB
 				attempts.push({ model: c.id, reason: "no usable credential" });
 				continue;
 			}
-			gate?.record(response.usage?.cost?.total ?? 0);
-			if (usage && response.usage) {
-				usage.input += response.usage.input;
-				usage.output += response.usage.output;
-				usage.cost += response.usage.cost?.total ?? 0;
-			}
+			bill(response.usage);
 			if (response.stopReason === "aborted") throw new Error(`Completion aborted on ${c.id}`);
 			if (response.stopReason === "error") {
 				attempts.push({ model: c.id, reason: reasonText(response.errorMessage ?? "provider error") });
@@ -326,35 +354,32 @@ async function loadGlobalSettings(): Promise<Settings> {
 }
 
 /** OMP's global settings, credentials and model registry. Close it to release the credential store. */
-export async function openOmp() {
+export async function openOmp(): Promise<ModelBackend & { registry: ModelRegistry }> {
 	const settings = await loadGlobalSettings();
 	const authStorage = await discoverSessionAuthStorage(undefined, { settings });
 	try {
 		const registry = new ModelRegistry(authStorage, undefined, { settings });
 		await registry.refresh("online-if-uncached");
-		return { settings, registry, close: () => authStorage.close() };
-	} catch (error) {
-		authStorage.close();
-		throw error;
-	}
-}
-
-async function openSdkBackend(): Promise<ModelBackend> {
-	const { settings, registry, close } = await openOmp();
-	try {
 		const disabled = disabledProviderIds(settings);
 		const enabled = (models: Model<Api>[]) => models.filter(model => !disabled.has(model.provider));
 		return {
-			settings,
+			settings, registry,
 			pool: role => enabled(role === undefined ? registry.getAvailable("all") : roleCandidatePool(role, settings, registry)),
 			find: (provider, id) => registry.find(provider, id),
-			async send(model, { system, input, thinkingLevel }) {
+			async send(model, { system, input, thinkingLevel }, retries) {
 				if (!(await registry.getApiKey(model))) return undefined;
 				const level = concreteThinkingLevel(thinkingLevel);
+				// The latest reply; a retry replaces it, so it is billed here rather than by the caller.
+				let replaced: AssistantMessage | undefined;
 				return withCredentialRedaction(true, () =>
 					retryTransientCompletion(
-						() =>
-							completeSimple(
+						attempt => {
+							if (attempt > 1) {
+								if (replaced) retries?.record(replaced.usage);
+								replaced = undefined;
+								retries?.admit();
+							}
+							return completeSimple(
 								model,
 								{
 									systemPrompt: system ? [system] : [],
@@ -365,20 +390,26 @@ async function openSdkBackend(): Promise<ModelBackend> {
 									reasoning: toReasoningEffort(level),
 									disableReasoning: shouldDisableReasoning(level) || undefined,
 								},
-							),
-						{ provider: model.provider },
+							);
+						},
+						{
+							provider: model.provider,
+							onAttempt: message => {
+								replaced = message;
+							},
+						},
 					),
 				);
 			},
-			close,
+			close: () => authStorage.close(),
 		};
 	} catch (error) {
-		close();
+		authStorage.close();
 		throw error;
 	}
 }
 
 /** Opens a text-completion client for `plan` over OMP's global settings, model registry, and credentials. */
 export async function openModel(plan: ModelPlan): Promise<ModelClient> {
-	return openModelWith(plan, await openSdkBackend());
+	return openModelWith(plan, await openOmp());
 }

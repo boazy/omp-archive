@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { type AttemptSize, BudgetStop, Ledger, RunBudget } from "./budget";
 import { cacheKey, normalizeQuestion, type SearchCache } from "./cache";
 import type { Engine, Settings } from "./config";
 import { InvalidReply, type ModelId } from "./domain";
@@ -7,6 +8,8 @@ import { FactId, filler } from "./ids";
 import type { AttemptGate, GatedComplete, Pricing, Usage } from "./models";
 import { concepts } from "./query";
 import type { ContextView, FactFilters, FactRecord, Store } from "./store";
+
+export { type AttemptSize, BudgetStop, Ledger, RunBudget } from "./budget";
 
 /**
  * Natural-language search: local retrieval, then optional model evaluation. The result is ranked
@@ -40,18 +43,22 @@ export interface FactInput {
 }
 
 export interface JudgeEvaluator {
-  /** Model the chain tries first; used for cache keys and the price estimate. */
+  /** Model the chain tries first. */
   model: ModelId;
-  /** Prices of every model the chain may try, fallbacks included. */
+  /** Prices of every model the chain may try, in attempt order, fallbacks included. */
   pricing: Pricing[];
   usage: Usage;
-  /** `gate` must admit every provider attempt, fallbacks included, before it is sent. */
+  /**
+   * `gate` must admit every provider attempt, fallbacks included, before it is sent. The result names
+   * the model that answered, which keys the cache entry and appears in explain.
+   */
   classify(question: string, fact: FactInput, gate: AttemptGate): Promise<{ class: Classification; confidence: number; model: ModelId }>;
   close(): void | Promise<void>;
 }
 
 export interface LlmEvaluator {
   complete: GatedComplete;
+  /** Prices of every candidate in attempt order. */
   pricing: Pricing[];
   usage: Usage;
   close(): void | Promise<void>;
@@ -63,6 +70,11 @@ export interface AskDeps {
   cache?: SearchCache;
   /** Asks the user to approve a costly run; must reject at once when nobody can answer. */
   confirm(message: string): Promise<boolean>;
+  /**
+   * Spending limits shared with other searches, such as every case and pass of a benchmark, so
+   * approvals and spending accumulate across them. Without it each search has its own budget.
+   */
+  runBudget?: RunBudget;
 }
 
 export interface AskRequest {
@@ -73,7 +85,7 @@ export interface AskRequest {
   deep: boolean;
   context: boolean;
   limit: number;
-  /** Overrides search.maxCostUsd for this run. */
+  /** Overrides search.maxCostUsd for this run; set it on the RunBudget instead when one is shared. */
   maxCost?: number;
 }
 
@@ -108,10 +120,19 @@ export interface Explain {
   skipped: number;
   failed: number;
   cacheHits: number;
+  /** Provider requests sent, fallbacks and retries included. */
   requests: number;
+  /** Models that answered, cache hits included, in the order they first answered. */
   models: string[];
   tokens: { input: number; output: number };
-  costUsd: { reported: number | null; estimated: number | null };
+  costUsd: {
+    /** Sum of the costs requests reported; null when none reported one. */
+    reported: number | null;
+    /** Pre-run estimate at the most expensive model with a known price; null when none has one. */
+    estimated: number | null;
+    /** Requests whose cost was not reported (no known price, or no usage returned); `reported` leaves them out. */
+    unreportedRequests: number;
+  };
   elapsedMs: number;
 }
 
@@ -162,64 +183,12 @@ function decodeLlm(text: string, allowed: ReadonlySet<string>) {
   return Object.fromEntries(parsed.data.results.map(r => [r.id, r.class])) as Record<string, Classification>;
 }
 
-/** Input cost at the most expensive candidate, or undefined if any price is unknown. */
-function priceOf(input: number, output: number, pricing: readonly Pricing[]) {
-  if (!pricing.length || pricing.some(p => !p.known)) return undefined;
-  return (input * Math.max(...pricing.map(p => p.input)) + output * Math.max(...pricing.map(p => p.output))) / 1e6;
-}
-
-const money = (usd: number) => `$${usd < 0.01 ? usd.toFixed(4) : usd.toFixed(2)}`;
-
-/** Raised by an attempt gate when the next provider request would exceed the approved spending. */
-export class BudgetStop extends Error {
-  override name = "BudgetStop";
-}
-
-/**
- * Spending for one run. Each provider attempt reserves its estimated cost before it starts, so
- * concurrent attempts cannot all pass while earlier ones are still unbilled. A finished attempt
- * replaces its reservation with the reported cost, or keeps the estimate when nothing was reported.
- * Without a known price (`limit` undefined), the approved candidate count is the only limit.
- */
-export class Budget {
-  spent = 0;
-  reserved = 0;
-
-  constructor(readonly limit: number | undefined) {}
-
-  gate(estimate: number): AttemptGate & { attempts: number; release(): void } {
-    let held = 0;
-    const budget = this;
-    return {
-      attempts: 0,
-      admit() {
-        if (budget.limit !== undefined && budget.spent + budget.reserved + estimate > budget.limit) {
-          throw new BudgetStop(`The next model request would exceed the approved ${money(budget.limit)}.`);
-        }
-        budget.reserved += estimate;
-        held += estimate;
-        this.attempts++;
-      },
-      record(cost: number) {
-        const released = Math.min(held, estimate);
-        held -= released;
-        budget.reserved -= released;
-        budget.spent += cost > 0 ? cost : estimate;
-      },
-      // An attempt that failed before billing keeps no reservation once its call settles.
-      release() {
-        budget.reserved -= held;
-        held = 0;
-      },
-    };
-  }
-}
-
 export async function ask(store: Store, request: AskRequest, settings: Settings, deps: AskDeps): Promise<AskResult> {
   const started = performance.now();
   const config = settings.search;
   const question = normalizeQuestion(request.question);
   if (!question) throw new Error("Enter a question.");
+  if (deps.runBudget && request.maxCost !== undefined) throw new Error("Set the cost limit on the shared RunBudget, not on one search.");
   const terms = [...new Set([...questionTerms(question), ...request.keywords.flatMap(k => k.split(",")).map(k => k.trim().toLowerCase()).filter(Boolean)])];
   const scope = store.countFacts(request.filters);
   const ranked = terms.length ? store.facts(concepts(terms, true), { ...request.filters, limit: Math.max(scope, 1) }) : [];
@@ -248,29 +217,28 @@ export async function ask(store: Store, request: AskRequest, settings: Settings,
   const explain: Explain = {
     engine, requestedEngine: request.engine, deep: request.deep ? "requested" : autoDeep ? "automatic" : false, terms,
     scopeFacts: scope, keywordMatches: ranked.length, candidates: candidates.length, evaluated: 0, skipped, failed: 0, cacheHits: 0,
-    requests: 0, models: [], tokens: { input: 0, output: 0 }, costUsd: { reported: null, estimated: null }, elapsedMs: 0,
+    requests: 0, models: [], tokens: { input: 0, output: 0 }, costUsd: { reported: null, estimated: null, unreportedRequests: 0 }, elapsedMs: 0,
   };
   if (skipped) notes.push(`Evaluated the ${evaluateCount} best-ranked of ${candidates.length} candidates. Use --deep or narrower filters to evaluate all of them.`);
 
   if (engine !== "direct" && evaluateCount) {
-    const budget = request.maxCost ?? config.maxCostUsd;
-    const approve = async (estimate: number | undefined, count: number, label: string) => {
-      explain.costUsd.estimated = estimate ?? null;
-      if (estimate !== undefined ? estimate <= budget : count <= config.maxUnpricedCandidates) return estimate === undefined ? undefined : budget;
-      const reason = estimate !== undefined
-        ? `Estimated cost ${money(estimate)} for ${count} candidates with ${label} exceeds the ${money(budget)} limit.`
-        : `${label} has no known price, and ${count} candidates exceed search.maxUnpricedCandidates (${config.maxUnpricedCandidates}).`;
-      if (!await deps.confirm(`${reason} Continue?`)) {
-        throw new Error(`${reason} Nothing was sent. Narrow the scope, use --engine direct, or raise the limit with --max-cost.`);
+    const runBudget = deps.runBudget ?? new RunBudget(config, request.maxCost);
+    const ledger = new Ledger();
+    // A hit counts only for a model this run's chain may use, and is credited to the model that answered.
+    const cached = <T>(chain: readonly Pricing[], keyOf: (model: ModelId) => string) => {
+      if (!deps.cache) return undefined;
+      for (const { model } of chain) {
+        const value = deps.cache.get<T>(keyOf(model), config.cache.maxAgeDays);
+        if (value !== undefined) return { value, model };
       }
-      return estimate === undefined ? undefined : Math.max(budget, estimate * 1.25);
+    };
+    const answeredBy = (model: ModelId) => {
+      if (!explain.models.includes(model)) explain.models.push(model);
     };
     const pending = Array.from({ length: evaluateCount }, (_, i) => i);
     if (engine === "smol") {
       const llm = await deps.llm();
       try {
-        explain.models = llm.pricing.map(p => p.model);
-        const primary = llm.pricing[0]?.model;
         // One request for a small set; otherwise bounded batches that each fit the token limit.
         const batches: number[][] = [];
         if (evaluateCount <= config.llmLimit && allTokens <= config.llmInputTokenLimit) batches.push(pending);
@@ -288,87 +256,84 @@ export async function ask(store: Store, request: AskRequest, settings: Settings,
           }
           if (batch.length) batches.push(batch);
         }
-        const work = batches.map(batch => {
+        const keyOf = (input: string, model: ModelId) => cacheKey({ v: RUBRIC_VERSION, kind: "batch", model, input });
+        const uncached: { batch: number[]; input: string; size: AttemptSize }[] = [];
+        for (const batch of batches) {
           const input = JSON.stringify({ question, facts: batch.map(i => inputs[i]) });
-          return { batch, input, key: cacheKey({ v: RUBRIC_VERSION, kind: "batch", model: primary, input }) };
-        });
-        const uncached = work.filter(w => {
-          const hit = deps.cache?.get<Record<string, Classification>>(w.key);
-          if (!hit) return true;
-          explain.cacheHits += w.batch.length;
-          for (const i of w.batch) classes.set(candidates[i].id.value, { class: hit[inputs[i].id] ?? "irrelevant", confidence: null });
-          return false;
-        });
-        const estimateIn = uncached.reduce((sum, w) => sum + tokens(llmPrompt) + tokens(w.input), 0);
-        const estimateOut = uncached.reduce((sum, w) => sum + 15 * w.batch.length, 0);
-        const approved = await approve(priceOf(estimateIn, estimateOut, llm.pricing), uncached.reduce((s, w) => s + w.batch.length, 0),
-          `${primary ?? "the LLM"}`);
-        const budget = new Budget(approved);
+          const hit = cached<Record<string, Classification>>(llm.pricing, model => keyOf(input, model));
+          if (!hit) {
+            uncached.push({ batch, input, size: { input: tokens(llmPrompt) + tokens(input), output: 15 * batch.length, candidates: batch.length } });
+            continue;
+          }
+          explain.cacheHits += batch.length;
+          answeredBy(hit.model);
+          for (const i of batch) classes.set(candidates[i].id.value, { class: hit.value[inputs[i].id] ?? "irrelevant", confidence: null });
+        }
+        explain.costUsd.estimated = await runBudget.approve(llm.pricing, uncached.map(w => w.size), deps.confirm) ?? null;
         for (const w of uncached) {
-          const gate = budget.gate(priceOf(tokens(llmPrompt) + tokens(w.input), 15 * w.batch.length, llm.pricing) ?? 0);
+          const gate = runBudget.gate(llm.pricing, w.size, ledger);
           try {
             const allowed = new Set(w.batch.map(i => inputs[i].id));
-            const { value } = await llm.complete(llmPrompt, w.input, text => decodeLlm(text, allowed), gate);
-            deps.cache?.put(w.key, value);
+            const { value, model } = await llm.complete(llmPrompt, w.input, text => decodeLlm(text, allowed), gate);
+            answeredBy(model);
+            deps.cache?.put(keyOf(w.input, model), value);
             for (const i of w.batch) classes.set(candidates[i].id.value, { class: value[inputs[i].id] ?? "irrelevant", confidence: null });
           } catch (error) {
             if (!(error instanceof BudgetStop)) notes.push(`A group of ${w.batch.length} candidates could not be evaluated: ${errorMessage(error).split("\n")[0]}`);
             for (const i of w.batch) failedIds.add(candidates[i].id.value);
           } finally {
-            explain.requests += gate.attempts;
             gate.release();
           }
         }
         explain.tokens = { input: llm.usage.input, output: llm.usage.output };
-        explain.costUsd.reported = llm.usage.cost || null;
       } finally {
         await llm.close();
       }
     } else {
       const judge = await deps.judge();
       try {
-        explain.models = [judge.model];
-        const keyOf = (i: number) => cacheKey({ v: RUBRIC_VERSION, kind: "judge", model: judge.model, question, input: JSON.stringify(inputs[i]) });
+        const keyOf = (i: number, model: ModelId) => cacheKey({ v: RUBRIC_VERSION, kind: "judge", model, question, input: JSON.stringify(inputs[i]) });
         const uncached = pending.filter(i => {
-          const hit = deps.cache?.get<{ class: Classification; confidence: number }>(keyOf(i));
+          const hit = cached<{ class: Classification; confidence: number }>(judge.pricing, model => keyOf(i, model));
           if (!hit) return true;
           explain.cacheHits++;
-          classes.set(candidates[i].id.value, hit);
+          answeredBy(hit.model);
+          classes.set(candidates[i].id.value, hit.value);
           return false;
         });
         const perJudgment = tokens(question) + 150;
-        const estimateIn = uncached.reduce((sum, i) => sum + inputTokens[i] + perJudgment, 0);
-        const approved = await approve(priceOf(estimateIn, uncached.length * 5, judge.pricing), uncached.length, judge.model);
-        const budget = new Budget(approved);
+        const sizeOf = (i: number): AttemptSize => ({ input: inputTokens[i] + perJudgment, output: 5, candidates: 1 });
+        explain.costUsd.estimated = await runBudget.approve(judge.pricing, uncached.map(sizeOf), deps.confirm) ?? null;
         let next = 0;
         const worker = async () => {
           while (next < uncached.length) {
             const i = uncached[next++];
-            // Each attempt, fallbacks included, reserves its cost at the chain's highest price before it starts.
-            const gate = budget.gate(priceOf(inputTokens[i] + perJudgment, 5, judge.pricing) ?? 0);
+            // Each attempt, fallbacks included, reserves its cost before it starts.
+            const gate = runBudget.gate(judge.pricing, sizeOf(i), ledger);
             try {
               const answer = await judge.classify(question, inputs[i], gate);
               if (!classifications.includes(answer.class)) throw new InvalidReply("Judgment returned an unknown class");
-              if (!explain.models.includes(answer.model)) explain.models.push(answer.model);
+              answeredBy(answer.model);
               const value = { class: answer.class, confidence: answer.confidence };
-              deps.cache?.put(keyOf(i), value);
+              deps.cache?.put(keyOf(i, answer.model), value);
               classes.set(candidates[i].id.value, value);
             } catch (error) {
               failedIds.add(candidates[i].id.value);
               if (!(error instanceof BudgetStop) && notes.length < 5) notes.push(`A judgment failed: ${errorMessage(error).split("\n")[0]}`);
             } finally {
-              explain.requests += gate.attempts;
               gate.release();
             }
           }
         };
         await Promise.all(Array.from({ length: Math.min(settings.search.judge.concurrency, uncached.length) }, worker));
         explain.tokens = { input: judge.usage.input, output: judge.usage.output };
-        explain.costUsd.reported = judge.usage.cost || null;
       } finally {
         await judge.close();
       }
     }
+    explain.requests = ledger.requests;
+    explain.costUsd.reported = ledger.reported;
+    explain.costUsd.unreportedRequests = ledger.unreported;
     if (failedIds.size) {
       notes.push(`${failedIds.size} of ${evaluateCount} candidates were not evaluated because of errors or the cost limit.`);
     }

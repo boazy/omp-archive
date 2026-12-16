@@ -3,6 +3,8 @@ import type { Api, AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EntryId, type Message, ModelId, type ModelPlan, Selector } from "../src/domain";
 import { extract, type Fact } from "../src/extract";
+import { BudgetStop, Ledger, RunBudget } from "../src/budget";
+import { meteredChatJudge } from "../src/judge";
 import {
 	type CompletionRequest,
 	createComplete,
@@ -11,6 +13,7 @@ import {
 	ModelPlanError,
 	openModelWith,
 	resolveCandidates,
+	type RetryGate,
 } from "../src/models";
 
 function model(provider: string, id: string): Model<Api> {
@@ -37,7 +40,7 @@ function reply(text: string, stopReason: AssistantMessage["stopReason"] = "stop"
 	return { role: "assistant", content: [{ type: "text", text }], stopReason, errorMessage } as AssistantMessage;
 }
 
-type Send = (model: Model<Api>, request: CompletionRequest) => Promise<AssistantMessage | undefined>;
+type Send = (model: Model<Api>, request: CompletionRequest, retries?: RetryGate) => Promise<AssistantMessage | undefined>;
 
 function fakeBackend(
 	overrides: Record<string, unknown>,
@@ -51,9 +54,9 @@ function fakeBackend(
 		settings: Settings.isolated(overrides),
 		pool: () => available,
 		find: (provider: string, id: string) => catalog.find(m => m.provider === provider && m.id === id),
-		async send(m: Model<Api>, request: CompletionRequest) {
+		async send(m: Model<Api>, request: CompletionRequest, retries?: RetryGate) {
 			backend.sent.push({ model: `${m.provider}/${m.id}`, request });
-			return options.send ? options.send(m, request) : reply(`from ${m.id}`);
+			return options.send ? options.send(m, request, retries) : reply(`from ${m.id}`);
 		},
 		close() {
 			backend.closed++;
@@ -260,6 +263,44 @@ describe("createComplete", () => {
 		expect(events).toEqual(["admit", "record 0.01", "admit", "record 0.01"]);
 	});
 
+	test("a backend retry is admitted and billed under its model, and a refused retry stops the chain", async () => {
+		const usage = (cost: number) => ({ input: 10, output: 1, cost: { total: cost } }) as AssistantMessage["usage"];
+		const backend = fakeBackend({}, [haiku, flash], {
+			// One transient failure replaced by a retry, as the SDK backend's retry loop does.
+			send: async (_m, _request, retries) => {
+				retries?.record(usage(0.02));
+				retries?.admit();
+				return { ...reply("ok"), usage: usage(0.01) } as AssistantMessage;
+			},
+		});
+		const complete = createComplete(resolveCandidates(chain, backend), backend);
+		const events: string[] = [];
+		let admits = 0;
+		let allowed = Number.POSITIVE_INFINITY;
+		const gate = {
+			admit(model?: ModelId) {
+				if (++admits > allowed) throw new Error("over budget");
+				events.push(`admit ${model}`);
+			},
+			record(cost: number, model?: ModelId) {
+				events.push(`record ${cost} ${model}`);
+			},
+		};
+		expect((await complete("s", "i", String, gate)).value).toBe("ok");
+		expect(events).toEqual([
+			"admit anthropic/claude-haiku-4-5",
+			"record 0.02 anthropic/claude-haiku-4-5",
+			"admit anthropic/claude-haiku-4-5",
+			"record 0.01 anthropic/claude-haiku-4-5",
+		]);
+		// Only the first request is allowed: the refused retry must not fall through to the next model.
+		admits = 0;
+		allowed = 1;
+		backend.sent.length = 0;
+		await expect(complete("s", "i", String, gate)).rejects.toThrow("over budget");
+		expect(backend.sent.map(s => s.model)).toEqual(["anthropic/claude-haiku-4-5"]);
+	});
+
 	test("an aborted reply stops the chain", async () => {
 		const backend = fakeBackend({}, [haiku, flash], { send: async () => reply("", "aborted") });
 		const complete = createComplete(
@@ -269,6 +310,40 @@ describe("createComplete", () => {
 		await expect(complete("s", "i", String)).rejects.toThrow(/aborted/);
 		expect(backend.sent).toHaveLength(1);
 	});
+});
+
+test.each([true, false])("the SDK chat judge cannot retry an invalid label above its budget (priced=%s)", async known => {
+	const backend = fakeBackend({}, [haiku], { send: async () => reply("unrecognized-label") });
+	const candidates = resolveCandidates(plan("anthropic/claude-haiku-4-5"), backend);
+	const budget = new RunBudget({ maxCostUsd: 0.001, maxUnpricedCandidates: 1 });
+	const ledger = new Ledger();
+	const gate = budget.gate([{ model: candidates[0].id, known, input: known ? 1 : 0, output: 0 }],
+		{ input: 900, output: 1, candidates: 1 }, ledger);
+	const judge = meteredChatJudge(haiku, createComplete(candidates, backend), gate);
+	const request = { state: "A sample fact", questions: { relevance: { type: "choice" as const,
+		instructions: "Does this answer the question?", criteria: { direct: "It does", irrelevant: "It does not" } } } };
+	await expect(judge.judge(request)).rejects.toBeInstanceOf(BudgetStop);
+	expect(backend.sent).toHaveLength(1);
+	expect(ledger.requests).toBe(1);
+	expect(budget.unpriced).toBe(known ? 0 : 1);
+	expect(budget.spent).toBeCloseTo(known ? 0.0009 : 0);
+});
+
+test("a corrected chat judgment bills both tries and gives the SDK answer", async () => {
+	let sent = 0;
+	const backend = fakeBackend({}, [haiku], { send: async () => reply(++sent === 1 ? "unrecognized-label" : "direct") });
+	const candidates = resolveCandidates(plan("anthropic/claude-haiku-4-5"), backend);
+	const ledger = new Ledger();
+	const budget = new RunBudget({ maxCostUsd: 0, maxUnpricedCandidates: 2 });
+	const gate = budget.gate([{ model: candidates[0].id, known: false, input: 0, output: 0 }],
+		{ input: 900, output: 1, candidates: 1 }, ledger);
+	const result = await meteredChatJudge(haiku, createComplete(candidates, backend), gate).judge({
+		state: "An example", questions: { relevance: { type: "choice", instructions: "Does this answer the question?",
+			criteria: { direct: "It does", irrelevant: "It does not" } } },
+	});
+	expect(result.answers.relevance.choice).toBe("direct");
+	expect(ledger.requests).toBe(2);
+	expect(budget.unpriced).toBe(2);
 });
 
 test("openModelWith closes the backend when the plan cannot resolve", async () => {

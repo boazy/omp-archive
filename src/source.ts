@@ -86,9 +86,8 @@ export async function listSessions(sessionsRoot?: string): Promise<SessionInfo[]
 /** Retained conversation of one session: every tree branch plus its advisor transcripts. */
 export async function readSession(info: SessionInfo): Promise<Conversation> {
 	const { header, entries } = await loadTranscript(info.file);
-	const delivered: AdvisorNote[] = [];
-	const primary = convertPrimary(entries, info.created, delivered);
-	const advisors = await readAdvisorTranscripts(info, delivered);
+	const primary = convertPrimary(entries, info.created);
+	const advisors = await readAdvisorTranscripts(info, primary.messages);
 	const leafId = resolveSessionLeafId(entries);
 	const leaf = leafId === null ? undefined : primary.nearest.get(leafId);
 	const conversation: Conversation = { ...info, messages: [...primary.messages, ...advisors] };
@@ -121,6 +120,7 @@ interface Part {
 	role: Message["role"];
 	text: string;
 	model?: ModelId;
+	effort?: Effort;
 	severity?: Severity;
 	advisor?: string;
 }
@@ -139,7 +139,7 @@ function convertTree(
 	entries: readonly SessionEntry[],
 	fallbackTimestamp: number,
 	qualify: (id: string) => string,
-	extract: (entry: SessionEntry) => Part[],
+	extract: (entry: SessionEntry, effort: Effort | undefined) => Part[],
 	labels: ReadonlyMap<string, string> = new Map(),
 ): Converted {
 	const messages: Message[] = [];
@@ -158,13 +158,14 @@ function convertTree(
 		timeAt.set(entry, timestamp);
 
 		let last = parentNearest;
-		const parts = extract(entry);
+		const parts = extract(entry, effort);
 		const label = labels.get(entry.id);
 		parts.forEach((part, index) => {
 			const id = EntryId.parse(qualify(index === 0 ? entry.id : `${entry.id}#${index + 1}`));
 			const message: Message = { id, parent: last, timestamp, role: part.role, text: part.text };
 			if (part.model) message.model = part.model;
-			if (part.role === "assistant" && effort) message.effort = effort;
+			const level = part.role === "assistant" ? effort : part.effort;
+			if (level) message.effort = level;
 			if (part.severity) message.severity = part.severity;
 			if (part.advisor) message.advisor = part.advisor;
 			if (index === 0 && label) message.label = label;
@@ -209,18 +210,18 @@ function parentFirst(entries: readonly SessionEntry[]): Array<[SessionEntry, Ses
 	return ordered;
 }
 
-function convertPrimary(entries: readonly SessionEntry[], fallbackTimestamp: number, delivered: AdvisorNote[]): Converted {
+function convertPrimary(entries: readonly SessionEntry[], fallbackTimestamp: number): Converted {
 	const labels = new Map<string, string>();
 	for (const entry of entries) {
 		if (entry.type !== "label" || typeof entry.targetId !== "string") continue;
 		if (typeof entry.label === "string" && entry.label.trim()) labels.set(entry.targetId, entry.label);
 		else labels.delete(entry.targetId);
 	}
-	return convertTree(entries, fallbackTimestamp, id => id, entry => primaryParts(entry, delivered), labels);
+	return convertTree(entries, fallbackTimestamp, id => id, primaryParts, labels);
 }
 
-function primaryParts(entry: SessionEntry, delivered: AdvisorNote[]): Part[] {
-	if (entry.type === "custom_message") return customParts({ ...entry, role: "custom" }, delivered);
+function primaryParts(entry: SessionEntry): Part[] {
+	if (entry.type === "custom_message") return customParts({ ...entry, role: "custom" });
 	if (entry.type !== "message") return [];
 	const message = entry.message;
 	switch (message.role) {
@@ -236,7 +237,7 @@ function primaryParts(entry: SessionEntry, delivered: AdvisorNote[]): Part[] {
 			return [model ? { role: "assistant", text, model } : { role: "assistant", text }];
 		}
 		case "custom":
-			return customParts(message, delivered);
+			return customParts(message);
 		default:
 			return [];
 	}
@@ -244,14 +245,13 @@ function primaryParts(entry: SessionEntry, delivered: AdvisorNote[]): Part[] {
 
 type CustomRecord = Pick<CustomMessage, "role" | "customType" | "content" | "details" | "attribution">;
 
-function customParts(message: CustomRecord, delivered: AdvisorNote[]): Part[] {
+function customParts(message: CustomRecord): Part[] {
 	if (message.customType === ADVISOR_CUSTOM_TYPE) {
 		const notes = advisorNotes(message.details);
 		if (!notes) {
 			const text = contentText(message.content);
 			return text ? [{ role: "advisor", text }] : [];
 		}
-		delivered.push(...notes);
 		return notes.map(note => advisorPart(note.note, note.severity, note.advisor));
 	}
 	if (!isUserTurnInitiator({ ...message, display: true, timestamp: 0 })) return [];
@@ -284,9 +284,9 @@ function advisorPart(text: string, severity: Severity | undefined, advisor: stri
 
 /**
  * Substantive replies and undelivered `advise` notes from each `__advisor[.<slug>].jsonl` beside the session.
- * Notes already delivered into the primary transcript are dropped here.
+ * Merge matching notes into their delivery point in the primary conversation.
  */
-async function readAdvisorTranscripts(info: SessionInfo, delivered: readonly AdvisorNote[]): Promise<Message[]> {
+async function readAdvisorTranscripts(info: SessionInfo, primary: readonly Message[]): Promise<Message[]> {
 	if (!info.file.endsWith(JSONL_SUFFIX)) return [];
 	const dir = info.file.slice(0, -JSONL_SUFFIX.length);
 	let names: string[];
@@ -300,14 +300,18 @@ async function readAdvisorTranscripts(info: SessionInfo, delivered: readonly Adv
 		if (code === "ENOENT" || code === "ENOTDIR") return [];
 		throw err;
 	}
-	// Delivered notes by advisor slug ("" = default advisor) and normalized text, counted.
-	const remaining = new Map<string, number>();
+	// Stack deliveries newest first so repeated notes match earlier model calls first.
+	const remaining = new Map<string, Message[]>();
 	const displayNames = new Map<string, string>();
-	for (const note of delivered) {
+	for (let i = primary.length - 1; i >= 0; i--) {
+		const note = primary[i];
+		if (note.role !== "advisor") continue;
 		const slug = note.advisor ? slugifyAdvisorName(note.advisor) : "";
-		if (note.advisor && !displayNames.has(slug)) displayNames.set(slug, note.advisor);
-		const key = `${slug}\0${normalizeAdvisorNote(note.note)}`;
-		remaining.set(key, (remaining.get(key) ?? 0) + 1);
+		if (note.advisor) displayNames.set(slug, note.advisor);
+		const key = `${slug}\0${normalizeAdvisorNote(note.text)}`;
+		const deliveries = remaining.get(key);
+		if (deliveries) deliveries.push(note);
+		else remaining.set(key, [note]);
 	}
 	const messages: Message[] = [];
 	for (const name of names) {
@@ -315,34 +319,31 @@ async function readAdvisorTranscripts(info: SessionInfo, delivered: readonly Adv
 		const slug = stem === ADVISOR_TRANSCRIPT_STEM ? "" : stem.slice(ADVISOR_TRANSCRIPT_STEM.length + 1);
 		const advisor = slug ? (displayNames.get(slug) ?? slug) : undefined;
 		const { entries } = await loadTranscript(path.join(dir, name));
-		const isDelivered = (note: string): boolean => {
-			const key = `${slug}\0${normalizeAdvisorNote(note)}`;
-			const count = remaining.get(key) ?? 0;
-			if (count === 0) return false;
-			remaining.set(key, count - 1);
-			return true;
-		};
+		const takeDelivery = (note: string) => remaining.get(`${slug}\0${normalizeAdvisorNote(note)}`)?.pop();
 		const converted = convertTree(
 			entries,
 			info.created,
 			id => `${stem}:${id}`,
-			entry => advisorParts(entry, advisor, isDelivered),
+			(entry, effort) => advisorParts(entry, effort, advisor, takeDelivery),
 		);
 		messages.push(...converted.messages);
 	}
 	return messages;
 }
 
-function advisorParts(entry: SessionEntry, advisor: string | undefined, isDelivered: (note: string) => boolean): Part[] {
+function advisorParts(
+	entry: SessionEntry,
+	effort: Effort | undefined,
+	advisor: string | undefined,
+	takeDelivery: (note: string) => Message | undefined,
+): Part[] {
 	if (entry.type !== "message" || entry.message.role !== "assistant") return [];
 	const message = entry.message;
 	const model = modelOf(message.provider, message.model);
 	const parts: Part[] = [];
 	const pushText = (text: string) => {
 		if (!isSubstantive(text)) return;
-		const part = advisorPart(text, undefined, advisor);
-		if (model) part.model = model;
-		parts.push(part);
+		parts.push({ role: "advisor", text, advisor, model, effort });
 	};
 	let text = "";
 	let separated = false;
@@ -356,12 +357,17 @@ function advisorParts(entry: SessionEntry, advisor: string | undefined, isDelive
 		separated = true;
 		if (block.type !== "toolCall" || block.name !== ADVISE_TOOL_NAME) continue;
 		const args = PersistedNote.safeParse(block.arguments);
-		if (!args.success || !isSubstantive(args.data.note) || isDelivered(args.data.note)) continue;
+		if (!args.success || !isSubstantive(args.data.note)) continue;
+		const delivery = takeDelivery(args.data.note);
+		if (delivery) {
+			if (model) delivery.model = model;
+			if (effort) delivery.effort = effort;
+			delivery.severity ??= args.data.severity;
+			continue;
+		}
 		pushText(text);
 		text = "";
-		const part = advisorPart(args.data.note, args.data.severity, advisor);
-		if (model) part.model = model;
-		parts.push(part);
+		parts.push({ role: "advisor", text: args.data.note, severity: args.data.severity, advisor, model, effort });
 	}
 	pushText(text);
 	return parts;

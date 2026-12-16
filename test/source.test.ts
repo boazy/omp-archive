@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -61,7 +61,7 @@ describe("readSession", () => {
 	let conversation: Conversation;
 	let byId: Map<string, Message>;
 
-	test("loads fixture", async () => {
+	beforeAll(async () => {
 		await writeJsonl(file, [
 			header("s1", { parentSession: "/old/parent.jsonl" }),
 			{ type: "thinking_level_change", id: "tl1", parentId: null, timestamp: ts(), thinkingLevel: "high" },
@@ -97,14 +97,15 @@ describe("readSession", () => {
 		]);
 		await writeJsonl(path.join(artifacts, "__advisor.architecture.jsonl"), [
 			header("adv-arch"),
-			user("p1", null, "<session-update>delta</session-update>", { synthetic: true, attribution: "agent" }),
+			{ type: "thinking_level_change", id: "eff", parentId: null, timestamp: ts(), thinkingLevel: "medium" },
+			user("p1", "eff", "<session-update>delta</session-update>", { synthetic: true, attribution: "agent" }),
 			assistant("v1", "p1", [
 				{ type: "thinking", thinking: "advisor reasoning" },
 				text("No issues."),
 				call("advise", { note: "Check the null case!", severity: "concern" }),
 				call("advise", { note: "Consider caching results", severity: "nit" }),
 				call("read", { path: "y" }),
-			]),
+			], { model: "reviewer" }),
 			{ type: "message", id: "vr", parentId: "v1", timestamp: ts(), message: { role: "toolResult", toolCallId: "c", toolName: "read", content: [text("y")], isError: false, timestamp: clock } },
 			assistant("v2", "vr", [text("The retry path still leaks a handle.")]),
 		]);
@@ -137,8 +138,13 @@ describe("readSession", () => {
 	});
 
 	test("splits delivered advisor cards into chained notes", () => {
-		expect(byId.get("cm1")).toMatchObject({ role: "advisor", text: "Check the null case", severity: "concern", advisor: "Architecture", parent: "a2" });
-		expect(byId.get("cm1#2")).toMatchObject({ role: "advisor", text: "Minor nit", parent: "cm1" });
+		expect(byId.get("cm1")).toMatchObject({
+			role: "advisor", text: "Check the null case", severity: "concern", advisor: "Architecture", parent: "a2",
+			model: "anthropic/reviewer", effort: "medium",
+		});
+		expect(byId.get("cm1#2")).toMatchObject({ role: "advisor", text: "Minor nit", parent: "cm1", model: "anthropic/claude-test" });
+		expect(byId.get("cm1#2")?.effort).toBeUndefined();
+		expect(byId.get("__advisor.architecture:v1")).toMatchObject({ model: "anthropic/reviewer", effort: "medium" });
 		expect(byId.get("cm1#2")?.advisor).toBeUndefined();
 		expect(byId.get("a4")).toMatchObject({ parent: "cm1#2", model: "openai/gpt-test", timestamp: byId.get("cm1")!.timestamp });
 		expect(byId.get("u3")?.parent).toBe(byId.get("a4")!.id);

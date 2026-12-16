@@ -6,12 +6,15 @@ const color = process.stdout.isTTY && process.env.NO_COLOR === undefined && proc
 const heading = (text: string) => color ? `\x1b[1m${text}\x1b[22m` : text;
 const commandName = (text: string) => color ? `\x1b[36m${text}\x1b[39m` : text;
 
+/** The preferred executable name. `omp-archive` runs the same program. */
+export const NAME = "ompa";
+
 export function examples(...lines: string[]) {
-  return `\n${heading(lines.length === 1 ? "Example:" : "Examples:")}\n${lines.map(line => `  omp-archive ${line}`).join("\n")}`;
+  return `\n${heading(lines.length === 1 ? "Example:" : "Examples:")}\n${lines.map(line => `  ${NAME} ${line}`).join("\n")}`;
 }
 
-export const program = new Command("omp-archive")
-  .description("Save OMP conversations locally and search them without reopening a session.")
+export const program = new Command(NAME)
+  .description("Save OMP conversations locally, then search them after the original sessions are gone.")
   .usage("<command> [options]")
   .version(version, "-V, --version", "Print the version")
   .helpOption("-h, --help", "Show help for this command")
@@ -21,7 +24,7 @@ export const program = new Command("omp-archive")
   .configureHelp({
     helpWidth: Math.min(process.stdout.columns || 80, 96),
     minWidthToWrap: 16,
-    subcommandTerm: cmd => cmd.name(),
+    subcommandTerm: cmd => [cmd.name(), ...cmd.aliases()].join(", "),
     styleTitle: heading,
     styleCommandText: commandName,
     styleSubcommandText: commandName,
@@ -33,7 +36,20 @@ export const program = new Command("omp-archive")
       return `  ${term.trimStart()}\n    ${wrapped}`;
     },
   })
-  .addHelpText("after", `\n${heading("Start here:")}\n  omp-archive scan\n  omp-archive archive --no-extract\n  omp-archive search \"database\"\n\nFor command help, run omp-archive help <command> or add -h.`);
+  .addHelpText("after", `\n${heading("Start here:")}
+  ${NAME} source scan
+  ${NAME} source import --no-extract
+  ${NAME} fact search backup schedule
+
+For command help, run ${NAME} help <command> [subcommand] or add -h.
+The omp-archive command runs the same program.`);
+
+/** A command group: running it without a subcommand shows its help. */
+export function group(parent: CommandUnknownOpts, name: string, summary: string, description: string, ...example: string[]) {
+  const cmd = parent.command(name).usage("<command> [options]").summary(summary).description(description);
+  if (example.length) cmd.addHelpText("after", examples(...example));
+  return cmd;
+}
 
 // Commander’s built-in `help` resolves only one level. Keep deep help and error
 // hints in sync with the command tree, without maintaining a second list of names.
@@ -44,7 +60,7 @@ function navigation(command: CommandUnknownOpts, path: string) {
   command.command("help [names...]", { hidden: true }).action((names = []) => {
     let current = command;
     for (const name of names) {
-      const next = current.commands.find(sub => sub.name() === name);
+      const next = current.commands.find(sub => sub.name() === name || sub.aliases().includes(name));
       if (!next) return current.error(`error: unknown command '${name}'`);
       current = next;
     }
@@ -56,9 +72,12 @@ export async function runCli(args: string[]) {
   navigation(program, program.name());
   // A bare command group is a request to browse, not a usage error.
   if (!args.length) program.help();
-  if (args.length === 1) {
-    const group = program.commands.find(command => command.name() === args[0]);
-    if (group?.commands.length) group.help();
+  let current: CommandUnknownOpts = program;
+  for (const [index, name] of args.entries()) {
+    const next = current.commands.find(sub => sub.name() === name);
+    if (!next) break;
+    current = next;
+    if (index === args.length - 1 && current.commands.length) current.help();
   }
   await program.parseAsync(args, { from: "user" });
 }

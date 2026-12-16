@@ -36,8 +36,8 @@ test("text scan strips terminal controls from titles and explains the empty stat
   expect(scan.out).toContain(id);
   expect(scan.out).toContain("[2J title?\n");
   expect(scan.out).not.toMatch(/[\u001b\u202e]/);
-  expect(scan.out).toContain('run "omp-archive archive" with the same options');
-  expect(box.run({ command: "archive" }).code).toBe(0);
+  expect(scan.out).toContain("run 'ompa source import' with the same options");
+  expect(box.run({ command: "import" }).code).toBe(0);
   const empty = box.run({ command: "scan", text: true });
   expect(empty.out).toContain("No sessions need archiving.\n1 session is already archived and unchanged.");
   expect(box.run({ command: "scan", text: true, olderThan: 30, project: "/elsewhere" }).out.trim()).toBe("No OMP sessions found in /elsewhere.");
@@ -62,6 +62,6 @@ test("invalid requests fail with one short message", async () => {
     expect(result.err).not.toContain("    at ");
     expect(result.err.trim().split("\n").length).toBe(1);
   }
-  const missing = box.run({ command: "archive", session: "019c625b-b900-7000-8000-00000000ffff", text: true });
+  const missing = box.run({ command: "import", session: "019c625b-b900-7000-8000-00000000ffff", text: true });
   expect(missing.err.trim()).toBe("No OMP session has the ID 019c625b-b900-7000-8000-00000000ffff.");
 }, 30000);

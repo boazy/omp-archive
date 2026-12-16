@@ -1,5 +1,5 @@
 import type { Settings } from "./config";
-import type { EntryId } from "./domain";
+import type { EntryId, SessionId } from "./domain";
 import type { ArchivedMessage, FactRecord, SearchHit, SessionListing, SessionView, Stats } from "./store";
 
 // Human-readable terminal output for query commands. Plain text only: spaces, line breaks and a few
@@ -16,10 +16,12 @@ export interface QueryResults {
   config: ConfigView;
   stats: Stats;
   verify: Stats;
-  search: SessionListing[] | SearchHit[];
+  sessions: SessionListing[];
+  search: SearchHit[];
   facts: FactRecord[];
   tree: SessionView;
   show: SessionView;
+  message: ArchivedMessage & { session: SessionId };
 }
 export type QueryCommand = keyof QueryResults;
 
@@ -28,10 +30,12 @@ const renderers: { [C in QueryCommand]: (result: QueryResults[C], width: number)
   config: renderConfig,
   stats: renderStats,
   verify: (stats, width) => ["Integrity check passed.", "", ...renderStats(stats, width)],
-  search: renderSearch,
+  sessions: renderListing,
+  search: renderHits,
   facts: renderFacts,
   tree: renderTree,
   show: renderShow,
+  message: renderMessage,
 };
 
 export function renderQuery<C extends QueryCommand>(command: C, result: QueryResults[C], width = 80): string {
@@ -166,7 +170,7 @@ function settingRows(group: object, prefix = ""): [string, string][] {
 
 function renderStats(stats: Stats, width: number) {
   if (!stats.sessions) {
-    return ["The archive is empty.", ...wrap("Run omp-archive scan to list eligible sessions, then omp-archive archive.", width)];
+    return ["The archive is empty.", ...wrap("Run ompa source scan to list eligible sessions, then ompa source import.", width)];
   }
   return fields([
     ["Sessions", `${count(stats.sessions)} (${count(stats.extracted)} with extracted facts)`],
@@ -176,18 +180,10 @@ function renderStats(stats: Stats, width: number) {
   ]);
 }
 
-// search
-
-const isHits = (rows: QueryResults["search"]): rows is SearchHit[] => rows.length > 0 && "snippet" in rows[0];
-
-function renderSearch(rows: QueryResults["search"], width: number) {
-  if (!rows.length) {
-    return ["No matching sessions found.", ...wrap("Try fewer or shorter words, or remove the --tag and --project filters.", width)];
-  }
-  return isHits(rows) ? renderHits(rows, width) : renderListing(rows, width);
-}
+// session list, session search and message search
 
 function renderListing(sessions: SessionListing[], width: number) {
+  if (!sessions.length) return ["No archived sessions match.", ...wrap("Remove the --tag and --project filters.", width)];
   const lines = [sessions.length === 1 ? "1 recent session" : `${count(sessions.length)} recent sessions`];
   for (const s of sessions) {
     lines.push("", ...paragraph(s.title, width), `  ${inline(s.id)}`, `  ${date(s.modified)}  ${inline(s.project)}`);
@@ -197,11 +193,12 @@ function renderListing(sessions: SessionListing[], width: number) {
       if (summary.length > 3) lines[lines.length - 1] = truncate(`${lines.at(-1)} …`, width);
     }
   }
-  lines.push("", ...hint("Read a session:", "omp-archive show SESSION", width));
+  lines.push("", ...hint("Read a session:", "ompa session show SESSION", width));
   return lines;
 }
 
 function renderHits(hits: SearchHit[], width: number) {
+  if (!hits.length) return ["No matches found.", ...wrap("Try fewer or shorter words, or remove the --tag and --project filters.", width)];
   const sessions = Map.groupBy(hits, hit => hit.id);
   const lines = [`${plural(hits.length, "match", "matches")} in ${plural(sessions.size, "session")}`];
   for (const [id, group] of sessions) {
@@ -211,7 +208,7 @@ function renderHits(hits: SearchHit[], width: number) {
       lines.push(...wrap(excerpt(hit.snippet), width, "    "));
     }
   }
-  lines.push("", ...hint("Read a match in context:", "omp-archive show SESSION --leaf ENTRY", width));
+  lines.push("", ...hint("Read a match in context:", "ompa session show SESSION --leaf ENTRY", width));
   return lines;
 }
 
@@ -219,7 +216,7 @@ function renderHits(hits: SearchHit[], width: number) {
 
 function renderFacts(facts: FactRecord[], width: number) {
   if (!facts.length) {
-    return ["No matching facts found.", ...wrap(`Try a shorter --subject, or remove the --tag, --project and --session filters.
+    return ["No matching facts found.", ...wrap(`Try fewer words, or remove the --tag, --project and --session filters.
 Sessions archived with --no-extract have no facts.`, width)];
   }
   const lines = [plural(facts.length, "fact")];
@@ -230,7 +227,7 @@ Sessions archived with --no-extract have no facts.`, width)];
     lines.push(`  ${f.kind}, ${f.status}, ${date(f.timestamp)}`,
       ...wrap(`Session ${inline(f.session)}, ${f.sources.length === 1 ? "entry" : "entries"} ${sources}`, width, "  "));
   }
-  lines.push("", ...hint("Read a source in context:", "omp-archive show SESSION --leaf ENTRY", width));
+  lines.push("", ...hint("Read a source in context:", "ompa session show SESSION --leaf ENTRY", width));
   return lines;
 }
 
@@ -295,7 +292,7 @@ function renderTree(view: SessionView, width: number) {
     for (; kids.length === 1; kids = children.get(kids[0].entry) ?? []) row(inner, kids[0]);
     stack.push(...branches(kids, inner));
   }
-  if (view.messages.length) lines.push("", ...hint("Read one branch:", `omp-archive show ${inline(view.id)} --leaf ENTRY`, width));
+  if (view.messages.length) lines.push("", ...hint("Read one branch:", `ompa session show ${inline(view.id)} --leaf ENTRY`, width));
   return lines;
 }
 
@@ -318,15 +315,25 @@ function renderShow(view: SessionView, width: number) {
   if (!view.messages.length) return [...lines, "", "This session has no archived messages."];
   if ([...childrenOf(view.messages).values()].some(kids => kids.length > 1)) {
     lines.push("", ...wrap("This session has several branches, listed in archive order. To read one branch, pass its last entry to --leaf.", width),
-      ...hint("List the branches:", `omp-archive tree ${inline(view.id)}`, width));
+      ...hint("List the branches:", `ompa session tree ${inline(view.id)}`, width));
   }
   let previous: EntryId | null = null;
   for (const m of view.messages) {
-    lines.push("", `── ${author(m)}  ${inline(m.entry)}  ${date(m.timestamp)}`);
-    const notes = details(m, previous);
-    if (notes.length) lines.push(...wrap(notes.join(", "), width, "   "));
-    lines.push(...wrap(clean(m.text, true).replace(/^\n+|\n+$/g, ""), width));
+    lines.push("", ...messageBlock(m, previous, width));
     previous = m.entry;
   }
   return lines;
+}
+
+function messageBlock(m: ArchivedMessage, previous: EntryId | null, width: number) {
+  const lines = [`── ${author(m)}  ${inline(m.entry)}  ${date(m.timestamp)}`];
+  const notes = details(m, previous);
+  if (notes.length) lines.push(...wrap(notes.join(", "), width, "   "));
+  lines.push(...wrap(clean(m.text, true).replace(/^\n+|\n+$/g, ""), width));
+  return lines;
+}
+
+function renderMessage(m: QueryResults["message"], width: number) {
+  return [...messageBlock(m, m.parent, width), "",
+    ...hint("Read the conversation up to here:", `ompa session show ${inline(m.session)} --leaf ${inline(m.entry)}`, width)];
 }

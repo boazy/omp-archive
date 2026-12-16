@@ -1,5 +1,6 @@
 import { homedir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { mkdirSync } from "node:fs";
+import { dirname, isAbsolute, join } from "node:path";
 import { z } from "zod";
 import { Selector } from "./domain";
 import { errorMessage } from "./errors";
@@ -30,6 +31,36 @@ export function paths() {
     config: join(xdg("XDG_CONFIG_HOME", ".config"), "config.toml"),
     database: join(xdg("XDG_DATA_HOME", ".local/share"), "archive.sqlite"),
   };
+}
+
+const template = `# omp-archive settings. Remove the leading # to change a value.
+# Run 'ompa config validate' after editing and 'ompa config show' to see every value in effect.
+
+# archiveAfterDays = 21
+# compressAfterDays = 7
+# maxMessageBytes = 32768
+
+# [extraction]
+# enabled = true
+# model = "@smol"
+# fallbacks = []
+`;
+
+/** Opens the configuration in $VISUAL or $EDITOR, creating a commented template first. */
+export async function editSettings(file = paths().config) {
+  const editor = process.env.VISUAL || process.env.EDITOR;
+  if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error(`config edit needs a terminal. Edit ${file} directly instead.`);
+  if (!editor) throw new Error(`Set VISUAL or EDITOR, or edit ${file} directly.`);
+  if (!await Bun.file(file).exists()) {
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    await Bun.write(file, template);
+  }
+  // The editor variable may hold arguments, such as "code --wait".
+  const argv = process.platform === "win32" ? ["cmd", "/c", `${editor} "${file}"`] : ["/bin/sh", "-c", `${editor} "$1"`, "sh", file];
+  const child = Bun.spawn(argv, { stdio: ["inherit", "inherit", "inherit"] });
+  if (await child.exited !== 0) throw new Error(`${editor} exited with code ${child.exitCode}. ${file} was not checked.`);
+  await loadSettings(file);
+  return file;
 }
 
 export async function loadSettings(file = paths().config): Promise<Settings> {

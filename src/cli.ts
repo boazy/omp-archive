@@ -1,13 +1,13 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { type Command, InvalidArgumentError, Option, type OptionValues } from "@commander-js/extra-typings";
-import { loadSettings, paths } from "./config";
+import { editSettings, loadSettings, paths } from "./config";
 import { renderQuery, type QueryCommand, type QueryResults } from "./display";
-import { EntryId, SessionId } from "./domain";
+import { EntryId, type Message, SessionId } from "./domain";
 import { errorMessage } from "./errors";
-import { examples, program, runCli } from "./help";
+import { examples, group, NAME, program, runCli } from "./help";
 import { DailyTime, runJob } from "./job";
-import { installSkill } from "./skill";
+import { installSkill, skillStatus, uninstallSkill } from "./skill";
 import { Store } from "./store";
 
 type Output = { json?: boolean; text?: boolean };
@@ -18,15 +18,16 @@ function outputOptions<A extends unknown[], O extends OptionValues>(cmd: Command
     .option("--text", "Keep the terminal layout when piping output");
 }
 
+const isText = (options: Output) => !!options.text || (!options.json && !!process.stdout.isTTY);
+
 function print<C extends QueryCommand>(view: C, result: QueryResults[C], options: Output) {
-  const text = options.text || (!options.json && process.stdout.isTTY);
-  console.log(text ? renderQuery(view, result, process.stdout.columns || 80) : JSON.stringify(result, null, 2));
+  console.log(isText(options) ? renderQuery(view, result, process.stdout.columns || 80) : JSON.stringify(result, null, 2));
 }
 
 function query<C extends QueryCommand>(view: C, options: Output, read: (store: Store) => QueryResults[C]) {
   const { database } = paths();
   if (!existsSync(database)) {
-    throw new Error(`No archive found at ${database}.\nRun 'omp-archive scan' to preview sessions, then 'omp-archive archive --no-extract' to save them locally.`);
+    throw new Error(`No archive found at ${database}.\nRun '${NAME} source scan' to preview sessions, then '${NAME} source import --no-extract' to save them locally.`);
   }
   const store = new Store(database, true);
   try { print(view, read(store), options); } finally { store.close(); }
@@ -44,28 +45,37 @@ function days(value: string) {
   return parseInt(value, 10);
 }
 
-function limit(value: string) {
+function count(value: string) {
   if (!/^\d+$/.test(value) || Number(value) < 1 || Number(value) > 1000) {
     throw new InvalidArgumentError("Choose a whole number from 1 to 1000.");
   }
   return Number(value);
 }
 
-type Operation = "scan" | "archive" | "maintain";
+/** `ENTRY@SESSION`, splitting at the last `@`. */
+function messageRef(value: string) {
+  const at = value.lastIndexOf("@");
+  if (at < 1 || at === value.length - 1) throw new InvalidArgumentError("Use ENTRY@SESSION, such as 0a1b2c3d@desk-lamp.");
+  return { entry: EntryId.parse(value.slice(0, at)), session: value.slice(at + 1) };
+}
+
+type Operation = "list" | "scan" | "import" | "compress" | "maintain";
 interface RunOptions extends Output {
   project?: string;
   session?: SessionId;
   olderThan?: number;
   dryRun?: boolean;
   extract?: boolean;
+  verbose?: boolean;
+  quiet?: boolean;
 }
 
 // Only the worker loads the OMP SDK. Help and local queries never need a model.
 async function runWorker(command: Operation, options: RunOptions) {
   const payload = JSON.stringify({
     command, olderThan: options.olderThan, project: options.project, session: options.session,
-    dryRun: command === "scan" || !!options.dryRun, extract: options.extract !== false,
-    text: !!options.text || (!options.json && !!process.stdout.isTTY),
+    dryRun: command === "scan" || command === "list" || !!options.dryRun, extract: options.extract !== false,
+    text: isText(options), verbose: !!options.verbose, quiet: !!options.quiet,
   });
   const child = Bun.spawn([process.execPath, "--no-env-file", join(import.meta.dir, "maintenance.ts"), payload], {
     stdout: "inherit", stderr: "inherit", stdin: "ignore",
@@ -74,107 +84,186 @@ async function runWorker(command: Operation, options: RunOptions) {
 }
 
 const project = () => new Option("-p, --project <dir>", "Match this exact project path").argParser(nonempty);
+const tag = () => new Option("-t, --tag <tag>", "Match a session tag").argParser(nonempty);
+const limit = () => new Option("-l, --limit <count>", "Show up to this many results").argParser(count).default(20);
+const archived = () => new Option("-s, --session <session>", "Limit results to one archived session or a unique ID prefix").argParser(nonempty);
 const age = () => new Option("-d, --older-than <days>", "Minimum days since last activity. Use 0 for any age.").argParser(days);
 const noModel = () => new Option("-x, --no-extract", "Skip model calls and save messages only");
 const preview = () => new Option("-n, --dry-run", "Preview changes without writing or calling a model");
+const verbose = () => new Option("-v, --verbose", "Also explain why each skipped session was skipped").conflicts("quiet");
+const quiet = () => new Option("-q, --quiet", "Print only errors and machine-readable records");
+const words = "Words to match. Use -- before a word that starts with a dash.";
 
-program.commandsGroup("Archive sessions:");
-function selectSessions(name: "scan" | "archive") {
-  return program.command(name)
+program.commandsGroup("Search the archive:");
+
+const session = group(program, "session", "List, search and read archived sessions",
+  "Work with archived conversations. These commands read only the local archive, never OMP's live sessions.",
+  "session list -l 5", "session search migration", "session show 019c62");
+
+outputOptions(session.command("list")
+  .summary("List archived sessions, most recent first")
+  .description("List archived sessions by their last activity. Filters narrow the list without search words.")
+  .addOption(project()).addOption(tag()).addOption(limit()))
+  .addHelpText("after", examples("session list", "session list -t storage -l 5"))
+  .action(options => query("sessions", options, store => store.sessions(options)));
+
+outputOptions(session.command("search")
+  .summary("Search session titles, summaries and tags")
+  .description("Find archived sessions whose title, summary or tags contain every word.")
+  .argument("<words...>", words)
+  .addOption(project()).addOption(tag()).addOption(limit()))
+  .addHelpText("after", examples("session search backup", "session search -- --dry-run"))
+  .action((terms, options) => query("search", options, store => store.searchSessions(terms, options)));
+
+for (const view of ["show", "tree"] as const) {
+  const tree = view === "tree";
+  outputOptions(session.command(view)
+    .summary(tree ? "Browse branches and find message IDs" : "Read a conversation or one branch")
+    .description(tree ? `View the branches of an archived session. Pass a message ID to '${NAME} session show --leaf' to read the conversation up to that point.`
+      : `Read the messages of an archived session. Use '${NAME} session tree' to find a message ID, then --leaf to follow only that branch.`)
+    .argument("<session>", "Session ID or unique prefix", nonempty)
+    .option("--leaf <entry>", "Show only the path from the first message to this ID", value => EntryId.parse(nonempty(value))))
+    .addHelpText("after", examples(`session ${view} 019c62`, `session ${view} 019c62 --leaf 01234567`))
+    .action((id, options) => query(view, options, store => store.show(store.resolve(id), tree, options.leaf)));
+}
+
+const message = group(program, "message", "Search and read archived messages",
+  "Find individual archived messages and read them with their source details.",
+  "message search 'connection pool'", "message show 0a1b2c3d@019c62");
+
+outputOptions(message.command("search")
+  .summary("Search the text of archived messages")
+  .description("Find archived messages that contain every word.")
+  .argument("<words...>", words)
+  .addOption(project()).addOption(tag()).addOption(archived())
+  .addOption(new Option("-r, --role <role>", "Match messages from one author").choices(["user", "assistant", "advisor"] as const))
+  .addOption(limit()))
+  .addHelpText("after", examples("message search timeout -r user", "message search retry -s 019c62"))
+  .action((terms, options) => query("search", options, store => store.searchMessages(terms, {
+    ...options, role: options.role as Message["role"] | undefined, session: options.session ? store.resolve(options.session) : undefined,
+  })));
+
+outputOptions(message.command("show")
+  .summary("Read one archived message")
+  .description("Print one archived message with its author, time, model and preservation details.")
+  .argument("<entry@session>", "Message ID, then @ and the session ID or a unique prefix", messageRef))
+  .addHelpText("after", examples("message show 0a1b2c3d@019c62"))
+  .action((ref, options) => query("message", options, store => store.message(store.resolve(ref.session), ref.entry)));
+
+const fact = group(program, "fact", "List and search extracted facts",
+  "Work with facts that a model extracted from archived conversations. Each fact lists the messages that support it.",
+  "fact list -s 019c62", "fact search backup schedule");
+
+function factFilters<A extends unknown[], O extends OptionValues>(cmd: Command<A, O>) {
+  return outputOptions(cmd.addOption(project()).addOption(tag()).addOption(archived())
+    .option("-S, --subject <text>", "Match subjects containing this text", nonempty)
+    .addOption(limit()));
+}
+
+factFilters(fact.command("list")
+  .summary("List facts, newest evidence first")
+  .description("List extracted facts with the IDs of the messages that support them. Filters narrow the list without search words."))
+  .addHelpText("after", examples("fact list -S storage", "fact list -s 019c62 -l 5"))
+  .action(options => query("facts", options, store => store.facts([], {
+    ...options, session: options.session ? store.resolve(options.session) : undefined,
+  })));
+
+factFilters(fact.command("search")
+  .summary("Search fact subjects, content and reasons")
+  .description("Find facts whose subject, content or reason contains every word.")
+  .argument("<words...>", words))
+  .addHelpText("after", examples("fact search backup", "fact search retry -s 019c62"))
+  .action((terms, options) => query("facts", options, store => store.facts(terms, {
+    ...options, session: options.session ? store.resolve(options.session) : undefined,
+  })));
+
+program.commandsGroup("Archive OMP sessions:");
+
+const source = group(program, "source", "Preview, import and compress original OMP sessions",
+  "Work with OMP's original session files. Importing copies conversations into the archive; OMP keeps the originals.",
+  "source scan", "source import -x -p \"$PWD\"");
+
+outputOptions(source.command("list")
+  .summary("List original OMP sessions and their archive state")
+  .description("List OMP's session files across all projects and show whether the archive holds their current version.")
+  .addOption(age()).addOption(project()))
+  .addHelpText("after", examples("source list", "source list -p \"$PWD\" -j"))
+  .action(options => runWorker("list", options));
+
+function selectSources(name: "scan" | "import") {
+  return source.command(name)
     .addOption(age()).addOption(project())
     .option("-s, --session <id>", "Select one OMP session by its full ID", value => SessionId.parse(nonempty(value)));
 }
 
-outputOptions(selectSessions("scan")
-  .summary("Preview sessions ready to archive")
+outputOptions(selectSources("scan")
+  .summary("Preview sessions ready to import")
   .description("List new or changed sessions without saving them or calling a model. The default wait is 21 days unless you change it in the configuration.")
   .option("-x, --no-extract", "Skip sessions that only need fact extraction"), true)
-  .addHelpText("after", examples("scan", "scan -d 7 -p \"$PWD\""))
+  .addHelpText("after", examples("source scan", "source scan -d 7 -p \"$PWD\""))
   .action(options => runWorker("scan", options));
 
-outputOptions(selectSessions("archive")
+outputOptions(selectSources("import")
   .summary("Save conversations and extract facts")
   .description("Save sessions after 21 days of inactivity by default. OMP keeps the originals. The configured model receives message text to summarize it and extract facts. Use -x to keep the text local.")
-  .addOption(preview()).addOption(noModel()), true)
-  .addHelpText("after", examples("archive -n -d 7", "archive -x -p \"$PWD\""))
-  .action(options => runWorker("archive", options));
+  .addOption(preview()).addOption(noModel()).addOption(verbose()).addOption(quiet()), true)
+  .addHelpText("after", examples("source import -n -d 7", "source import -x -p \"$PWD\""))
+  .action(options => runWorker("import", options));
 
-outputOptions(program.command("maintain")
-  .summary("Compress idle sessions and update the archive")
-  .description("Run maintenance across all projects. By default, OMP compresses sessions after 7 days on APFS or NTFS. Archiving starts after 21 days and sends text to the configured model unless you use -x. Originals stay in OMP.")
-  .option("-d, --older-than <days>", "Change the archive age for this run, not the compression age", days)
-  .addOption(preview()).addOption(noModel()), true)
-  .addHelpText("after", examples("maintain -n", "maintain --no-extract"))
-  .action(options => runWorker("maintain", options));
+outputOptions(source.command("compress")
+  .summary("Compress idle OMP session files")
+  .description("Compress idle session files in place on APFS or NTFS. OMP reads compressed files transparently. Nothing is archived.")
+  .option("-d, --older-than <days>", "Minimum idle days. Defaults to compressAfterDays from the configuration.", days)
+  .addOption(preview()).addOption(quiet()))
+  .addHelpText("after", examples("source compress -n", "source compress -d 14"))
+  .action(options => runWorker("compress", options));
 
-program.commandsGroup("Find and read:");
-function filtered(name: "search" | "facts") {
-  return program.command(name).addOption(project())
-    .option("-t, --tag <tag>", "Match a session tag", nonempty)
-    .option("-l, --limit <count>", "Show up to this many results", limit, 20);
+function maintenanceRun(cmd: Command, prefix = "") {
+  return outputOptions(cmd
+    .summary("Compress idle sessions and update the archive")
+    .description(`${prefix}Run maintenance across all projects. By default, OMP compresses sessions after 7 days on APFS or NTFS. Importing starts after 21 days and sends text to the configured model unless you use -x. Originals stay in OMP.`)
+    .option("-d, --older-than <days>", "Change the import age for this run, not the compression age", days)
+    .addOption(preview()).addOption(noModel()).addOption(verbose()).addOption(quiet()), true)
+    .action(options => runWorker("maintain", options));
 }
 
-outputOptions(filtered("search")
-  .summary("Find saved messages or list recent sessions")
-  .description("Find messages and summaries that contain every search term. Leave out the terms to list the most recently active sessions first.")
-  .argument("[words...]", "Words to match. Use -- before a term starting with a dash."))
-  .addHelpText("after", examples("search -l 5", "search migration -t sqlite", "search -- --dry-run"))
-  .action((words, options) => query("search", options, store => store.search(words.join(" "), options)));
-
-outputOptions(filtered("facts")
-  .summary("Find extracted facts and their sources")
-  .description("List extracted facts with the IDs of the messages that support them. Only assistant messages can support a decision.")
-  .option("-S, --subject <text>", "Find subjects containing this text", nonempty)
-  .option("-s, --session <id>", "Limit results to one archived session or a unique ID prefix", nonempty))
-  .addHelpText("after", examples("facts -S storage", "facts -s 019c62 -l 5"))
-  .action(options => query("facts", options, store => store.facts(options.subject ?? "", options,
-    options.session ? store.resolve(options.session) : undefined)));
-
-for (const view of ["tree", "show"] as const) {
-  const tree = view === "tree";
-  outputOptions(program.command(view)
-    .summary(tree ? "Browse branches and find message IDs" : "Read a conversation or one branch")
-    .description(tree ? "View the branches of a saved session. Use a message ID with 'show -e' to read the conversation up to that point."
-      : "Read the saved messages in a session. Use 'tree' to find a message ID and -e to follow just that branch.")
-    .argument("<session>", "Session ID or unique prefix from 'search'", nonempty)
-    .option("-e, --leaf <entry>", "Show only the path from the first message to this ID", value => EntryId.parse(nonempty(value))))
-    .addHelpText("after", examples(`${view} 019c62`, `${view} 019c62 -e 01234567`))
-    .action((id, options) => query(view, options, store => store.show(store.resolve(id), tree, options.leaf)));
-}
+const maintenance = group(program, "maintenance", "Run scheduled maintenance by hand",
+  `Run the same work as the scheduled job. '${NAME} maintain' is a shortcut for '${NAME} maintenance run'.`,
+  "maintenance run -n");
+maintenanceRun(maintenance.command("run")).addHelpText("after", examples("maintenance run -n", "maintenance run --no-extract"));
+maintenanceRun(program.command("maintain"), `Shortcut for '${NAME} maintenance run'. `)
+  .summary(`Shortcut for '${NAME} maintenance run'`)
+  .addHelpText("after", examples("maintain -n", "maintain --no-extract"));
 
 program.commandsGroup("Manage:");
+
+const db = group(program, "db", "Check the archive database",
+  "Inspect the local archive database without changing it.", "db stats", "db verify");
 for (const view of ["stats", "verify"] as const) {
-  outputOptions(program.command(view)
+  outputOptions(db.command(view)
     .summary(view === "stats" ? "Count sessions, messages, tags and facts" : "Check the archive for database errors")
     .description(view === "stats" ? "Count saved messages, facts and tags. See how many sessions have summaries."
       : "Check the SQLite database and its references without changing the archive. A failed check returns a nonzero exit code."))
-    .addHelpText("after", examples(view, `${view} -j`))
+    .addHelpText("after", examples(`db ${view}`, `db ${view} -j`))
     .action(options => query(view, options, store => store[view]()));
 }
 
-outputOptions(program.command("config")
-  .summary("Show settings and file locations")
-  .description("Show the settings in effect and where to edit them. If config.toml is missing, the built-in defaults apply."))
-  .addHelpText("after", examples("config", "config -j"))
-  .action(async options => print("config", { ...paths(), settings: await loadSettings() }, options));
-
-const job = program.command("job").usage("<command> [options]")
-  .summary("Schedule daily maintenance")
-  .description("Schedule 'omp-archive maintain' for your user account. Install the job first, then enable it when you are ready. Times are local.")
-  .addHelpText("after", examples("job install -t 04:30", "job enable", "job status"));
+const job = group(program, "job", "Schedule daily maintenance",
+  `Schedule '${NAME} maintenance run' for your user account. Install the job first, then enable it when you are ready. Times are local.`,
+  "job install --time 04:30", "job enable", "job status");
 
 job.command("install")
   .summary("Create a daily job, initially disabled")
   .description("Create a disabled job or update an existing one. Reinstalling keeps its enabled state. Use 'job enable' to start the schedule.")
-  .option("-t, --time <HH:MM>", "Daily start time in 24-hour format", DailyTime.DEFAULT.toString())
-  .addHelpText("after", examples("job install", "job install -t 04:30"))
+  .option("--time <HH:MM>", "Daily start time in 24-hour format", DailyTime.DEFAULT.toString())
+  .addHelpText("after", examples("job install", "job install --time 04:30"))
   .action(options => runJob("install", options.time));
 
-job.command("edit").usage("-t <HH:MM>")
+job.command("edit").usage("--time <HH:MM>")
   .summary("Change the daily start time")
   .description("Change the time without enabling or disabling the job.")
-  .requiredOption("-t, --time <HH:MM>", "New local start time in 24-hour format")
-  .addHelpText("after", examples("job edit -t 23:00"))
+  .requiredOption("--time <HH:MM>", "New local start time in 24-hour format")
+  .addHelpText("after", examples("job edit --time 23:00"))
   .action(options => runJob("edit", options.time));
 
 for (const [action, summary, details] of [
@@ -188,18 +277,66 @@ for (const [action, summary, details] of [
     .action(() => runJob(action, undefined));
 }
 
-const skill = program.command("skill").usage("<command>")
-  .summary("Set up archive search in OMP")
-  .description("Give OMP instructions for searching saved conversations and tracing facts to their sources.")
-  .addHelpText("after", examples("skill install"));
+const config = group(program, "config", "Show, edit and check settings",
+  "Settings live in config.toml. If it is missing, the built-in defaults apply.", "config show", "config validate");
+
+outputOptions(config.command("show")
+  .summary("Show settings and file locations")
+  .description("Show the settings in effect and where to edit them."))
+  .addHelpText("after", examples("config show", "config show -j"))
+  .action(async options => print("config", { ...paths(), settings: await loadSettings() }, options));
+
+config.command("path")
+  .summary("Print the configuration file path")
+  .description("Print where config.toml is read from. The file does not need to exist.")
+  .addHelpText("after", examples("config path"))
+  .action(() => console.log(paths().config));
+
+config.command("validate")
+  .summary("Check config.toml for errors")
+  .description("Check the configuration file and report every invalid setting. A failed check returns a nonzero exit code.")
+  .addHelpText("after", examples("config validate"))
+  .action(async () => {
+    const file = paths().config;
+    const exists = await Bun.file(file).exists();
+    await loadSettings(file);
+    console.log(exists ? `${file} is valid.` : `${file} does not exist. The built-in defaults apply.`);
+  });
+
+config.command("edit")
+  .summary("Open config.toml in your editor")
+  .description("Open the configuration in $VISUAL or $EDITOR, creating a commented template if needed, then check it.")
+  .addHelpText("after", examples("config edit"))
+  .action(async () => console.log(`${await editSettings()} is valid.`));
+
+const skill = group(program, "skill", "Set up archive search in OMP",
+  "Give OMP instructions for searching archived conversations and tracing facts to their sources.", "skill install", "skill status");
 
 skill.command("install")
   .summary("Install or update the search skill")
-  .description("Copy the bundled skill to ~/.agents/skills/omp-archive. This does not archive sessions or install a scheduled job.")
+  .description("Copy the bundled skill to ~/.agents/skills/omp-archive. This does not import sessions or install a scheduled job.")
   .addHelpText("after", examples("skill install"))
   .action(async () => {
     const file = await installSkill();
     console.log(process.stdout.isTTY ? `Search skill installed at ${file}` : file);
+  });
+
+skill.command("uninstall")
+  .summary("Remove the search skill")
+  .description("Remove the skill that 'skill install' copied. A skill you wrote yourself is never removed.")
+  .addHelpText("after", examples("skill uninstall"))
+  .action(async () => console.log(await uninstallSkill() ? "Search skill removed." : "The search skill is not installed."));
+
+outputOptions(skill.command("status")
+  .summary("Check whether the installed skill is current")
+  .description("Compare the installed skill with the one bundled with this version."))
+  .addHelpText("after", examples("skill status"))
+  .action(async options => {
+    const status = await skillStatus();
+    if (!isText(options)) return console.log(JSON.stringify(status, null, 2));
+    const advice = { missing: "Run 'ompa skill install'.", current: "", outdated: "Run 'ompa skill install' to update it.",
+      unmanaged: "This file was not installed by ompa, so ompa leaves it alone." }[status.state];
+    console.log(`Skill: ${status.state}\nPath: ${status.path}${advice && `\n${advice}`}`);
   });
 
 try { await runCli(process.argv.slice(2)); } catch (error) {

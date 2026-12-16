@@ -116,5 +116,6 @@ test("show preserves copyable commands in fenced and indented blocks at narrow w
 test("empty results explain what to change instead of printing nothing", () => {
   expect(renderQuery("search", [])).toContain("--tag");
   expect(renderQuery("facts", [])).toContain("--no-extract");
-  expect(renderQuery("stats", { sessions: 0, extracted: 0, messages: 0, facts: 0, tags: 0 })).toContain("omp-archive archive");
+  expect(renderQuery("sessions", [])).toContain("--tag");
+  expect(renderQuery("stats", { sessions: 0, extracted: 0, messages: 0, facts: 0, tags: 0 })).toContain("ompa source import");
 });

@@ -58,6 +58,11 @@ export interface Filters {
   limit: number;
 }
 
+export interface FactFilters extends Filters {
+  session?: SessionId;
+  subject?: string;
+}
+
 export interface Stats {
   sessions: number;
   extracted: number;
@@ -126,6 +131,9 @@ export interface SessionView {
 }
 
 type Params = (string | number | null)[];
+
+// Every word must match. Quoting keeps punctuation and FTS operators literal.
+const all = (words: string[]) => words.map(word => `"${word.replaceAll('"', '""')}"`).join(" AND ");
 
 const filterSql = `(?1 IS NULL OR s.project=?1) AND
   (?2 IS NULL OR EXISTS(SELECT 1 FROM session_tags WHERE session=s.id AND tag=?2))`;
@@ -213,28 +221,51 @@ export class Store {
     return SessionId.parse(rows[0][0]);
   }
 
-  search(term: string, filters: Filters): SessionListing[] | SearchHit[] {
-    const params = [filters.project ?? null, filters.tag?.toLowerCase() ?? null, filters.limit];
-    if (!term.trim()) return this.db.query<SessionListing, Params>(`SELECT s.id,s.title,s.project,s.modified,s.summary
-      FROM sessions s WHERE ${filterSql} ORDER BY s.modified DESC LIMIT ?3`).all(...params);
-    const match = term.trim().split(/\s+/).map(word => `"${word.replaceAll('"', '""')}"`).join(" AND ");
+  has(id: SessionId) {
+    return !!this.db.query("SELECT 1 FROM sessions WHERE id=?").get(id);
+  }
+
+  /** Recently active sessions first. */
+  sessions(filters: Filters): SessionListing[] {
+    return this.db.query<SessionListing, Params>(`SELECT s.id,s.title,s.project,s.modified,s.summary
+      FROM sessions s WHERE ${filterSql} ORDER BY s.modified DESC LIMIT ?3`)
+      .all(filters.project ?? null, filters.tag?.toLowerCase() ?? null, filters.limit);
+  }
+
+  searchSessions(words: string[], filters: Filters): SearchHit[] {
+    return this.db.query<SearchHit, Params>(`SELECT s.id,s.project,s.title,NULL entry,NULL role,
+      snippet(catalog,0,'[',']','…',28) snippet,catalog.rank score
+      FROM catalog JOIN sessions s ON s.rowid=catalog.rowid WHERE ${filterSql} AND catalog MATCH ?4
+      ORDER BY score LIMIT ?3`).all(filters.project ?? null, filters.tag?.toLowerCase() ?? null, filters.limit, all(words));
+  }
+
+  searchMessages(words: string[], filters: Filters & { session?: SessionId; role?: Message["role"] }): SearchHit[] {
     return this.db.query<SearchHit, Params>(`SELECT s.id,s.project,s.title,m.entry,m.role,
       snippet(message_index,0,'[',']','…',28) snippet, message_index.rank score
       FROM message_index JOIN messages m ON m.id=message_index.rowid JOIN sessions s ON s.id=m.session
-      WHERE ${filterSql} AND message_index MATCH ?4
-      UNION ALL SELECT s.id,s.project,s.title,NULL,NULL,snippet(catalog,0,'[',']','…',28),catalog.rank
-      FROM catalog JOIN sessions s ON s.rowid=catalog.rowid WHERE ${filterSql} AND catalog MATCH ?4
-      ORDER BY score LIMIT ?3`).all(...params, match);
+      WHERE ${filterSql} AND message_index MATCH ?4 AND (?5 IS NULL OR s.id=?5) AND (?6 IS NULL OR m.role=?6)
+      ORDER BY score LIMIT ?3`).all(filters.project ?? null, filters.tag?.toLowerCase() ?? null, filters.limit,
+      all(words), filters.session ?? null, filters.role ?? null);
   }
 
-  facts(subject: string, filters: Filters, session?: SessionId) {
+  /** Facts containing every word in their subject, content or reason, newest evidence first. */
+  facts(words: string[], filters: FactFilters) {
+    const text = "lower(f.subject||' '||f.content||' '||coalesce(f.reason,''))";
+    const match = words.map((_, i) => `AND instr(${text},lower(?${i + 6}))>0`).join(" ");
     return this.db.query<Omit<FactRecord, "sources"> & { sources: string }, Params>(`SELECT s.id session,f.kind,f.subject,f.content,f.reason,f.status,
         max(m.timestamp) timestamp,json_group_array(m.entry) sources
       FROM facts f JOIN sessions s ON s.id=f.session JOIN fact_sources fs ON fs.fact=f.id JOIN messages m ON m.id=fs.message
-      WHERE ${filterSql} AND instr(lower(f.subject),lower(?4))>0 AND (?5 IS NULL OR s.id=?5)
+      WHERE ${filterSql} AND (?4 IS NULL OR instr(lower(f.subject),lower(?4))>0) AND (?5 IS NULL OR s.id=?5) ${match}
       GROUP BY f.id ORDER BY timestamp DESC LIMIT ?3`)
-      .all(filters.project ?? null, filters.tag?.toLowerCase() ?? null, filters.limit, subject, session ?? null)
+      .all(filters.project ?? null, filters.tag?.toLowerCase() ?? null, filters.limit, filters.subject ?? null,
+        filters.session ?? null, ...words)
       .map((row): FactRecord => ({ ...row, sources: JSON.parse(row.sources) }));
+  }
+
+  /** One archived message with its full text. */
+  message(session: SessionId, entry: EntryId): ArchivedMessage & { session: SessionId } {
+    const view = this.show(session, false, entry);
+    return { ...view.messages.at(-1)!, session };
   }
 
   show(session: SessionId, tree: boolean, leaf?: EntryId): SessionView {

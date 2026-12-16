@@ -72,7 +72,7 @@ export async function runJob(action: string, time: string | undefined): Promise<
     home: homedir(),
     env: process.env,
     uid: process.getuid?.() ?? -1,
-    command: [process.execPath, join(import.meta.dir, "cli.ts"), "maintain"],
+    command: [process.execPath, join(import.meta.dir, "cli.ts"), "maintenance", "run"],
     run: spawnRunner,
     log: line => console.log(line),
   });
@@ -88,7 +88,7 @@ export async function manageJob(action: string, time: string | undefined, ctx: J
   const s = scheduler(ctx);
   const st = await s.state();
   const requireInstalled = () => {
-    if (!st.installed) throw new Error("The maintenance job is not installed. Run 'omp-archive job install' first.");
+    if (!st.installed) throw new Error("The maintenance job is not installed. Run 'ompa job install' first.");
   };
   switch (act) {
     case "install":
@@ -96,7 +96,7 @@ export async function manageJob(action: string, time: string | undefined, ctx: J
       if (act === "edit") requireInstalled();
       await s.write(at, st);
       ctx.log(`${st.installed ? "Updated" : "Installed"} the daily maintenance job for ${at} local time.`);
-      if (!st.enabled) ctx.log("The job is disabled. Run 'omp-archive job enable' to start the schedule.");
+      if (!st.enabled) ctx.log("The job is disabled. Run 'ompa job enable' to start the schedule.");
       return;
     case "enable":
       requireInstalled();
@@ -106,7 +106,7 @@ export async function manageJob(action: string, time: string | undefined, ctx: J
     case "disable":
       requireInstalled();
       if (st.enabled) await s.disable();
-      ctx.log("Daily maintenance is disabled. Run 'omp-archive job enable' to resume.");
+      ctx.log("Daily maintenance is disabled. Run 'ompa job enable' to resume.");
       return;
     case "uninstall":
       if (st.installed || st.enabled) await s.remove(st);
@@ -116,12 +116,12 @@ export async function manageJob(action: string, time: string | undefined, ctx: J
       ctx.log(`State: ${st.installed ? (st.enabled ? "enabled" : "disabled") : "not installed"}`);
       ctx.log(`Scheduler: ${s.name}`);
       if (!st.installed) {
-        ctx.log("Run 'omp-archive job install' to create a daily schedule.");
+        ctx.log("Run 'ompa job install' to create a daily schedule.");
         return;
       }
       ctx.log(`Schedule: ${st.time ? `daily at ${st.time}` : "unknown"}`);
       ctx.log(`Location: ${s.location}`);
-      if (!st.enabled) ctx.log("Run 'omp-archive job enable' to start the schedule.");
+      if (!st.enabled) ctx.log("Run 'ompa job enable' to start the schedule.");
       for (const note of s.notes ?? []) ctx.log(note);
       return;
   }

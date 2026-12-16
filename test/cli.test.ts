@@ -32,45 +32,69 @@ test("nested help opens the requested command without loading settings or schedu
   const edit = box.run("help", "job", "edit");
   expect(edit).toBe(box.run("job", "edit", "-h"));
   expect(edit).toBe(box.run("job", "help", "edit"));
-  expect(edit).toContain("omp-archive job edit");
-  expect(edit).toContain("-t, --time");
-  expect(box.run("skill", "install", "--help")).toContain("omp-archive skill install");
+  expect(edit).toContain("ompa job edit");
+  expect(edit).toContain("--time");
+  expect(box.run("skill", "install", "--help")).toContain("ompa skill install");
   expect(existsSync(join(box.home, ".agents"))).toBe(false);
-  expect(box.run("show", "-h")).toContain("--leaf");
+  expect(box.run("session", "show", "-h")).toContain("--leaf");
+  expect(box.run("help", "session", "show")).toBe(box.run("session", "show", "--help"));
+  for (const name of ["session", "message", "fact", "source", "db", "config", "maintenance"]) {
+    expect(box.run(name)).toBe(box.run("help", name));
+  }
+  expect(box.run("maintain", "-h")).toContain("maintenance run");
   expect(() => box.run("job", "edit")).toThrow("job edit --help");
-  expect(() => box.run("job", "edit", "-t", "25:00")).toThrow("00:00");
+  expect(() => box.run("job", "edit", "--time", "25:00")).toThrow("00:00");
   expect(() => box.run("help", "job", "unknown")).toThrow("job --help");
+  expect(() => box.run("help", "session", "unknown")).toThrow("session --help");
+  expect(() => box.run("search", "x")).toThrow("ompa --help");
 });
 
 test("invalid options point to the relevant help before opening the database", () => {
   using box = sandbox();
-  expect(() => box.run("search", "-l", "0")).toThrow("search --help");
-  expect(() => box.run("archive", "-d", "-2")).toThrow("archive --help");
+  expect(() => box.run("session", "list", "-l", "0")).toThrow("session list --help");
+  expect(() => box.run("source", "import", "-d", "-2")).toThrow("source import --help");
   expect(() => box.run("maintain", "--project", "x")).toThrow("maintain --help");
-  expect(() => box.run("tree")).toThrow("tree --help");
-  expect(() => box.run("search", "-j", "--text")).toThrow("search --help");
+  expect(() => box.run("maintenance", "run", "--project", "x")).toThrow("maintenance run --help");
+  expect(() => box.run("session", "tree")).toThrow("session tree --help");
+  expect(() => box.run("fact", "search")).toThrow("fact search --help");
+  expect(() => box.run("message", "search", "-j", "--text", "x")).toThrow("message search --help");
+  expect(() => box.run("message", "show", "no-session")).toThrow("ENTRY@SESSION");
+  expect(() => box.run("source", "import", "-v", "-q")).toThrow("source import --help");
   expect(() => box.run("job", "status", "--time", "05:00")).toThrow("job status --help");
-  expect(() => box.run("facts", "-s", "abc")).toThrow("omp-archive scan");
+  expect(() => box.run("fact", "list", "-s", "abc")).toThrow("ompa source scan");
 });
 
 test("XDG overrides and model chains work; malformed selectors are not ignored", async () => {
   using box = sandbox();
   const config = join(box.home, "cfg", "omp-archive", "config.toml");
   await Bun.write(config, `maxMessageBytes = 8192\n[extraction]\nmodel = "provider/cheap"\nfallbacks = ["@smol", "provider/backup"]`);
-  const parsed = JSON.parse(box.run("config"));
+  expect(box.run("config", "path")).toBe(config);
+  const parsed = JSON.parse(box.run("config", "show"));
   expect(parsed.database).toBe(join(box.home, "data", "omp-archive", "archive.sqlite"));
   expect(parsed.settings).toMatchObject({ maxMessageBytes: 8192, extraction: { model: "provider/cheap", fallbacks: ["@smol", "provider/backup"] } });
+  expect(box.run("config", "validate")).toContain("is valid");
   writeFileSync(config, `[extraction]\nmodel = "not a selector"`);
-  expect(() => box.run("config")).toThrow("@role");
+  expect(() => box.run("config", "show")).toThrow("@role");
+  expect(() => box.run("config", "validate")).toThrow("@role");
+  expect(() => box.run("config", "edit")).toThrow("needs a terminal");
 });
 
-test("skill install is repeatable and will not replace a user skill", () => {
+test("skill install is repeatable, reports status and never replaces or removes a user skill", () => {
   using box = sandbox();
+  expect(JSON.parse(box.run("skill", "status")).state).toBe("missing");
   const target = box.run("skill", "install");
   expect(target).toBe(join(box.home, ".agents", "skills", "omp-archive", "SKILL.md"));
   expect(box.run("skill", "install")).toBe(target);
+  expect(JSON.parse(box.run("skill", "status"))).toEqual({ path: target, state: "current" });
+  writeFileSync(target, "<!-- managed by omp-archive skill install -->\nolder");
+  expect(JSON.parse(box.run("skill", "status")).state).toBe("outdated");
+  expect(box.run("skill", "uninstall")).toBe("Search skill removed.");
+  expect(existsSync(target)).toBe(false);
+  expect(box.run("skill", "uninstall")).toBe("The search skill is not installed.");
+  box.run("skill", "install");
   writeFileSync(target, "my own skill");
   expect(() => box.run("skill", "install")).toThrow("unmanaged");
+  expect(() => box.run("skill", "uninstall")).toThrow("unmanaged");
   expect(readFileSync(target, "utf8")).toBe("my own skill");
 });
 
@@ -85,22 +109,29 @@ test("scan and no-model archive select isolated OMP sessions without altering so
   ].map(row => JSON.stringify(row)).join("\n") + "\n";
   await Bun.write(path, original);
   const select = ["--older-than", "0d", "--session", id, "--no-extract"];
-  expect(box.run("scan", ...select)).toContain(id);
-  expect(JSON.parse(box.run("archive", "-n", "-x", "-d", "0", "-s", id, "-p", "/example", "-j")).session).toBe(id);
-  expect(box.run("scan", "-d", "0", "-x", "-p", "/different")).toBe("");
+  expect(box.run("source", "scan", ...select)).toContain(id);
+  expect(JSON.parse(box.run("source", "list", "-j"))).toMatchObject([{ session: id, archive: "missing" }]);
+  expect(JSON.parse(box.run("source", "import", "-n", "-x", "-d", "0", "-s", id, "-p", "/example", "-j")).session).toBe(id);
+  expect(box.run("source", "scan", "-d", "0", "-x", "-p", "/different")).toBe("");
   expect(existsSync(join(box.home, "data/omp-archive/archive.sqlite"))).toBe(false);
-  box.run("archive", "-d", "0", "-x", "-s", id);
+  box.run("source", "import", "-d", "0", "-x", "-s", id);
+  expect(JSON.parse(box.run("source", "list"))).toMatchObject([{ session: id, archive: "messages only" }]);
   const hit = [{ id, entry: "01234567" }];
-  expect(JSON.parse(box.run("search", "windmill"))).toMatchObject(hit);
-  expect(JSON.parse(box.run("search", "-j", "-l", "1", "-p", "/example", "windmill"))).toMatchObject(hit);
-  expect(JSON.parse(box.run("search", "-t", "absent"))).toEqual([]);
-  expect(JSON.parse(box.run("search", "--", "--help"))).toEqual([]);
-  expect(JSON.parse(box.run("search"))).toMatchObject([{ id, title: "A fixture" }]);
-  expect(JSON.parse(box.run("facts", "-s", "019c62", "-S", "windmill"))).toEqual([]);
-  expect(JSON.parse(box.run("show", "019c62", "-e", "01234567")).messages).toMatchObject([{ text: "Locate the windmill" }]);
-  expect(box.run("tree", id, "--text")).toContain("01234567");
-  expect(box.run("show", id, "--text")).toContain("Locate the windmill");
-  expect(box.run("archive", ...select)).toBe("");
-  expect(JSON.parse(box.run("verify"))).toMatchObject({ sessions: 1, messages: 1, extracted: 0 });
+  expect(JSON.parse(box.run("message", "search", "windmill"))).toMatchObject(hit);
+  expect(JSON.parse(box.run("message", "search", "-j", "-l", "1", "-p", "/example", "-r", "user", "windmill"))).toMatchObject(hit);
+  expect(JSON.parse(box.run("message", "search", "-r", "assistant", "windmill"))).toEqual([]);
+  expect(JSON.parse(box.run("message", "search", "-t", "absent", "windmill"))).toEqual([]);
+  expect(JSON.parse(box.run("message", "search", "--", "--help"))).toEqual([]);
+  expect(JSON.parse(box.run("session", "list"))).toMatchObject([{ id, title: "A fixture" }]);
+  expect(JSON.parse(box.run("session", "search", "fixture"))).toMatchObject([{ id, entry: null }]);
+  expect(JSON.parse(box.run("fact", "list", "-s", "019c62", "-S", "windmill"))).toEqual([]);
+  expect(JSON.parse(box.run("fact", "search", "windmill"))).toEqual([]);
+  expect(JSON.parse(box.run("session", "show", "019c62", "--leaf", "01234567")).messages).toMatchObject([{ text: "Locate the windmill" }]);
+  expect(JSON.parse(box.run("message", "show", `01234567@${id}`))).toMatchObject({ session: id, text: "Locate the windmill" });
+  expect(box.run("message", "show", "01234567@019c62", "--text")).toContain("Locate the windmill");
+  expect(box.run("session", "tree", id, "--text")).toContain("01234567");
+  expect(box.run("session", "show", id, "--text")).toContain("Locate the windmill");
+  expect(box.run("source", "import", ...select)).toBe("");
+  expect(JSON.parse(box.run("db", "verify"))).toMatchObject({ sessions: 1, messages: 1, extracted: 0 });
   expect(readFileSync(path, "utf8")).toBe(original);
 }, 20000);

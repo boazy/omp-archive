@@ -4,8 +4,14 @@
   "private": true,
   "type": "module",
   "bin": {
+    "ompa": "bin/omp-archive",
     "omp-archive": "bin/omp-archive"
   },
+  "files": [
+    "bin",
+    "src",
+    "skills"
+  ],
   "engines": {
     "bun": ">=1.4.4"
   },

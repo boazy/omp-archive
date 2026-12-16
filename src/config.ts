@@ -11,6 +11,13 @@ const count = z.int().min(1).max(100_000);
 export const contextIncludes = ["messages", "facts", "all"] as const;
 export const engines = ["auto", "direct", "smol", "judge"] as const;
 export type Engine = (typeof engines)[number];
+/** How candidates are found, independently of how an engine evaluates them. */
+export const retrievals = ["auto", "keyword", "semantic", "hybrid"] as const;
+export type Retrieval = (typeof retrievals)[number];
+export const embeddingModels = ["multilingual-e5-small"] as const;
+export const weightVariants = ["int8", "fp32"] as const;
+export const precisions = ["int8", "fp16", "fp32"] as const;
+export type Precision = (typeof precisions)[number];
 export const Settings = z.strictObject({
   maxMessageBytes: z.int().min(128).default(32 * 1024),
   archiveAfterDays: days.default(21),
@@ -51,6 +58,37 @@ export const Settings = z.strictObject({
       maxAgeDays: z.int().min(1).max(36500).default(90),
       maxSizeMiB: z.int().min(1).max(100_000).default(256),
     }).prefault({}),
+    retrieval: z.enum(retrievals).default("auto"),
+    semantic: z.strictObject({
+      /** Nearest neighbours taken from the semantic index before fusion and evaluation. */
+      candidateLimit: z.int().min(1).max(1000).default(100),
+      /** Overrides the model's calibrated floor for weak neighbours; 0 keeps every neighbour. */
+      minSimilarity: z.number().min(0).max(1).optional(),
+    }).prefault({}),
+    hybrid: z.strictObject({
+      keywordWeight: z.number().min(0).max(10).default(1),
+      semanticWeight: z.number().min(0).max(10).default(1),
+      rrfConstant: z.int().min(1).max(1000).default(60),
+    }).prefault({}),
+  }).prefault({}),
+  /** Local semantic retrieval. Off until a model is installed and this is enabled. */
+  embedding: z.strictObject({
+    enabled: z.boolean().default(false),
+    model: z.strictObject({
+      name: z.enum(embeddingModels).default("multilingual-e5-small"),
+      /** Model weight precision, separate from the stored vector precision. */
+      quantization: z.enum(weightVariants).default("int8"),
+      device: z.literal("cpu").default("cpu"),
+    }).prefault({}),
+    index: z.strictObject({
+      /** Stored vector precision. Queries always use float32. */
+      precision: z.enum(precisions).default("int8"),
+      facts: z.boolean().default(true),
+      sessions: z.boolean().default(true),
+      /** Documents per worker request and per resumable checkpoint. */
+      batchSize: z.int().min(1).max(64).default(16),
+      syncOnMaintenance: z.boolean().default(true),
+    }).prefault({}),
   }).prefault({}),
 }).refine(s => s.extraction.chunkBytes > s.maxMessageBytes, {
   error: "extraction.chunkBytes must exceed maxMessageBytes",
@@ -72,6 +110,8 @@ export function paths() {
     database: join(xdg("XDG_DATA_HOME", ".local/share"), "archive.sqlite"),
     /** Disposable: deleting it only makes the next searches slower. Never back it up. */
     cache: join(xdg("XDG_CACHE_HOME", ".cache"), "search.sqlite"),
+    /** Holds downloaded models and the derived semantic index. Both can be deleted and rebuilt. */
+    cacheDir: xdg("XDG_CACHE_HOME", ".cache"),
   };
 }
 
@@ -96,6 +136,7 @@ const template = `# omp-archive settings. Remove the leading # to change a value
 # autoDeepLimit = 500
 # maxCostUsd = 0.10
 # maxUnpricedCandidates = 500
+# retrieval = "auto"       # auto, keyword, semantic or hybrid
 
 # [search.llm]
 # model = "@smol"
@@ -116,6 +157,31 @@ const template = `# omp-archive settings. Remove the leading # to change a value
 # enabled = true
 # maxAgeDays = 90
 # maxSizeMiB = 256
+
+# [search.semantic]
+# candidateLimit = 100
+# minSimilarity = 0.80     # default: the model's calibrated floor
+
+# [search.hybrid]
+# keywordWeight = 1.0
+# semanticWeight = 1.0
+# rrfConstant = 60
+
+# Local semantic retrieval. Run 'ompa embedding model install' first.
+# [embedding]
+# enabled = false
+
+# [embedding.model]
+# name = "multilingual-e5-small"
+# quantization = "int8"    # model weights: int8 or fp32
+# device = "cpu"
+
+# [embedding.index]
+# precision = "int8"       # stored vectors: int8, fp16 or fp32
+# facts = true
+# sessions = true
+# batchSize = 16
+# syncOnMaintenance = true
 `;
 
 /** Opens the configuration in $VISUAL or $EDITOR, creating a commented template first. */

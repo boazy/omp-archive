@@ -21,9 +21,11 @@
   },
   "dependencies": {
     "@commander-js/extra-typings": "15.1.0",
+    "@huggingface/tokenizers": "0.2.0",
     "@oh-my-pi/pi-ai": "19.6.1",
     "@oh-my-pi/pi-coding-agent": "19.6.1",
     "commander": "15.1.0",
+    "onnxruntime-node": "1.30.0",
     "zod": "^4.3.6"
   },
   "devDependencies": {

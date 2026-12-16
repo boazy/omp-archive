@@ -1,16 +1,16 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const id = "019c625b-b900-7000-8000-000000000002";
 
-async function sandbox(title: string) {
+async function sandbox(title: string, extra: Record<string, string> = {}) {
   const home = mkdtempSync(join(tmpdir(), "omp-archive-maint-"));
   const env = {
     PATH: process.env.PATH, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, "cfg"),
-    XDG_DATA_HOME: join(home, "data"), PI_CODING_AGENT_DIR: join(home, "agent"),
+    XDG_DATA_HOME: join(home, "data"), XDG_CACHE_HOME: join(home, "cache"), PI_CODING_AGENT_DIR: join(home, "agent"), ...extra,
   };
   const timestamp = "2026-02-16T10:20:30.000Z";
   await Bun.write(join(home, "agent/sessions/--example--", `2026-02-16T10-20-30-000Z_${id}.jsonl`), [
@@ -18,6 +18,7 @@ async function sandbox(title: string) {
     { type: "message", id: "01234567", timestamp, parentId: null, message: { role: "user", content: "Hi", timestamp: Date.parse(timestamp) } },
   ].map(row => JSON.stringify(row)).join("\n") + "\n");
   return {
+    home,
     database: join(home, "data/omp-archive/archive.sqlite"),
     run(request: Record<string, unknown> | string) {
       const payload = typeof request === "string" ? request
@@ -44,6 +45,32 @@ test("text scan strips terminal controls from titles and explains the empty stat
   expect(empty.out).toContain("No sessions need archiving.\n1 session is already archived and unchanged.");
   expect(box.run({ command: "scan", text: true, olderThan: 30, project: "/elsewhere" }).out.trim()).toBe("No OMP sessions found in /elsewhere.");
 }, 30000);
+
+test("maintenance updates an enabled semantic index after archiving, and a failure there keeps the archived session", async () => {
+  using box = await sandbox("Desk lamp", { OMPA_EMBED_WORKER: join(import.meta.dir, "fixtures/fake-worker.ts") });
+  await Bun.write(join(box.home, "cfg/omp-archive/config.toml"), "[embedding]\nenabled = true\n");
+  const preview = box.run({ command: "maintain", dryRun: true });
+  expect(preview.code).toBe(0);
+  // Bun may cache transpiled code there; ompa must not write anything.
+  expect(existsSync(join(box.home, "cache/omp-archive"))).toBe(false);
+  const first = box.run({ command: "maintain" });
+  expect(first.code).toBe(0);
+  const lines = first.out.trim().split("\n").map(line => JSON.parse(line));
+  expect(lines[0]).toEqual({ session: id, messages: 1, extracted: false });
+  expect(lines[1].embedding).toMatchObject({ generation: 1, documents: { facts: 0, sessions: 1 }, embedded: 1 });
+
+  // A worker that dies at once, as a broken native runtime would.
+  await Bun.write(join(box.home, "dying-worker.ts"), "process.exit(7);\n");
+  using broken = await sandbox("Desk lamp", { OMPA_EMBED_WORKER: join(box.home, "dying-worker.ts") });
+  await Bun.write(join(broken.home, "cfg/omp-archive/config.toml"), "[embedding]\nenabled = true\n");
+  const failed = broken.run({ command: "maintain" });
+  expect(failed.code).toBe(1);
+  expect(failed.err).toContain("The semantic index was not updated");
+  expect(failed.err).toContain("archive changes are saved");
+  const db = new Database(broken.database, { readonly: true });
+  expect(db.query("SELECT count(*) n FROM sessions").get()).toEqual({ n: 1 });
+  db.close();
+}, 60000);
 
 test("machine maintain prints only archive JSON lines and nothing when unchanged", async () => {
   using box = await sandbox("A fixture");

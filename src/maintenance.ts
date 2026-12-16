@@ -1,7 +1,7 @@
 import { statSync, existsSync } from "node:fs";
 import { z } from "zod";
 import { compress, describeCompression } from "./compress";
-import { loadSettings, paths } from "./config";
+import { loadSettings, paths, type Settings } from "./config";
 import { SessionId, type Complete, type SessionInfo } from "./domain";
 import { errorMessage } from "./errors";
 import { alternativeSlugs, extract, type Knowledge } from "./extract";
@@ -9,6 +9,8 @@ import type { SessionSlug } from "./ids";
 import { ModelCompletionError, openModel, type ModelClient } from "./models";
 import { preserve, type SavedMessage } from "./preserve";
 import { rebuildFacts } from "./rebuild";
+import { openEmbedder, unavailableReason } from "./embed-client";
+import { planSync, syncIndex } from "./semantic-index";
 import { listSessions, readSession } from "./source";
 import { Store } from "./store";
 
@@ -167,7 +169,44 @@ async function main() {
     problems.push(`${count(tally.factsFailed, "session")} ${tally.factsFailed === 1 ? "was" : "were"} archived without new facts `
       + "because extraction failed. Run 'ompa fact rebuild --failed' to retry only those.");
   }
+  if (command === "maintain") {
+    const problem = await syncEmbeddings(settings, dryRun, text, quiet);
+    if (problem) problems.push(problem);
+  }
   if (problems.length) throw new Error(problems.join(" "));
+}
+
+/**
+ * Updates the semantic index after archiving, when enabled. Runs after every archive write has been
+ * committed, so a failure here never undoes an import; it is reported and the next run retries.
+ * A dry run reports the plan without inference or writes.
+ */
+async function syncEmbeddings(settings: Settings, dryRun: boolean, text: boolean, quiet: boolean) {
+  if (!settings.embedding.enabled || !settings.embedding.index.syncOnMaintenance) return;
+  const { database } = paths();
+  if (!existsSync(database)) return;
+  let store: Store | undefined;
+  try {
+    const reason = unavailableReason(settings);
+    if (reason) return `The semantic index was not updated: ${reason}`;
+    store = new Store(database, true);
+    if (dryRun) {
+      const plan = planSync(store, settings);
+      if (text && !quiet) console.log(plan.upToDate ? "The semantic index is up to date." : `The semantic index would embed ${count(plan.embed, "text")} locally and reuse ${plan.reused}.`);
+      else if (!text) console.log(JSON.stringify({ embedding: plan }));
+      return;
+    }
+    const result = await syncIndex(store, settings, { open: () => openEmbedder(settings) });
+    if (text && !quiet) {
+      console.log(result.upToDate ? "The semantic index is up to date."
+        : `Updated the semantic index: ${count(result.embedded, "text")} embedded locally, ${result.reused} reused.`);
+    } else if (!text) console.log(JSON.stringify({ embedding: result }));
+    if (result.failed) return `${count(result.failed, "text")} could not be embedded; keyword search still finds them. Run 'ompa embedding status' for details.`;
+  } catch (error) {
+    return `The semantic index was not updated: ${clean(errorMessage(error))} The archive changes are saved; run 'ompa embedding sync' to retry.`;
+  } finally {
+    store?.close();
+  }
 }
 
 const SLUG_ATTEMPTS = 2;

@@ -1,10 +1,10 @@
 import { z } from "zod";
 import { cacheKey, normalizeQuestion, type SearchCache } from "./cache";
 import type { Engine, Settings } from "./config";
-import { type Complete, InvalidReply, type ModelId } from "./domain";
+import { InvalidReply, type ModelId } from "./domain";
 import { errorMessage } from "./errors";
 import { FactId, filler } from "./ids";
-import type { Pricing, Usage } from "./models";
+import type { AttemptGate, GatedComplete, Pricing, Usage } from "./models";
 import { concepts } from "./query";
 import type { ContextView, FactFilters, FactRecord, Store } from "./store";
 
@@ -42,14 +42,16 @@ export interface FactInput {
 export interface JudgeEvaluator {
   /** Model the chain tries first; used for cache keys and the price estimate. */
   model: ModelId;
-  pricing: Pricing;
+  /** Prices of every model the chain may try, fallbacks included. */
+  pricing: Pricing[];
   usage: Usage;
-  classify(question: string, fact: FactInput): Promise<{ class: Classification; confidence: number; model: ModelId }>;
+  /** `gate` must admit every provider attempt, fallbacks included, before it is sent. */
+  classify(question: string, fact: FactInput, gate: AttemptGate): Promise<{ class: Classification; confidence: number; model: ModelId }>;
   close(): void | Promise<void>;
 }
 
 export interface LlmEvaluator {
-  complete: Complete;
+  complete: GatedComplete;
   pricing: Pricing[];
   usage: Usage;
   close(): void | Promise<void>;
@@ -168,6 +170,51 @@ function priceOf(input: number, output: number, pricing: readonly Pricing[]) {
 
 const money = (usd: number) => `$${usd < 0.01 ? usd.toFixed(4) : usd.toFixed(2)}`;
 
+/** Raised by an attempt gate when the next provider request would exceed the approved spending. */
+export class BudgetStop extends Error {
+  override name = "BudgetStop";
+}
+
+/**
+ * Spending for one run. Each provider attempt reserves its estimated cost before it starts, so
+ * concurrent attempts cannot all pass while earlier ones are still unbilled. A finished attempt
+ * replaces its reservation with the reported cost, or keeps the estimate when nothing was reported.
+ * Without a known price (`limit` undefined), the approved candidate count is the only limit.
+ */
+export class Budget {
+  spent = 0;
+  reserved = 0;
+
+  constructor(readonly limit: number | undefined) {}
+
+  gate(estimate: number): AttemptGate & { attempts: number; release(): void } {
+    let held = 0;
+    const budget = this;
+    return {
+      attempts: 0,
+      admit() {
+        if (budget.limit !== undefined && budget.spent + budget.reserved + estimate > budget.limit) {
+          throw new BudgetStop(`The next model request would exceed the approved ${money(budget.limit)}.`);
+        }
+        budget.reserved += estimate;
+        held += estimate;
+        this.attempts++;
+      },
+      record(cost: number) {
+        const released = Math.min(held, estimate);
+        held -= released;
+        budget.reserved -= released;
+        budget.spent += cost > 0 ? cost : estimate;
+      },
+      // An attempt that failed before billing keeps no reservation once its call settles.
+      release() {
+        budget.reserved -= held;
+        held = 0;
+      },
+    };
+  }
+}
+
 export async function ask(store: Store, request: AskRequest, settings: Settings, deps: AskDeps): Promise<AskResult> {
   const started = performance.now();
   const config = settings.search;
@@ -256,21 +303,20 @@ export async function ask(store: Store, request: AskRequest, settings: Settings,
         const estimateOut = uncached.reduce((sum, w) => sum + 15 * w.batch.length, 0);
         const approved = await approve(priceOf(estimateIn, estimateOut, llm.pricing), uncached.reduce((s, w) => s + w.batch.length, 0),
           `${primary ?? "the LLM"}`);
+        const budget = new Budget(approved);
         for (const w of uncached) {
-          const spent = llm.usage.cost || priceOf(llm.usage.input, llm.usage.output, llm.pricing);
-          if (approved !== undefined && spent !== undefined && spent >= approved) {
-            for (const i of w.batch) failedIds.add(candidates[i].id.value);
-            continue;
-          }
-          explain.requests++;
+          const gate = budget.gate(priceOf(tokens(llmPrompt) + tokens(w.input), 15 * w.batch.length, llm.pricing) ?? 0);
           try {
             const allowed = new Set(w.batch.map(i => inputs[i].id));
-            const { value } = await llm.complete(llmPrompt, w.input, text => decodeLlm(text, allowed));
+            const { value } = await llm.complete(llmPrompt, w.input, text => decodeLlm(text, allowed), gate);
             deps.cache?.put(w.key, value);
             for (const i of w.batch) classes.set(candidates[i].id.value, { class: value[inputs[i].id] ?? "irrelevant", confidence: null });
           } catch (error) {
-            notes.push(`A group of ${w.batch.length} candidates could not be evaluated: ${errorMessage(error).split("\n")[0]}`);
+            if (!(error instanceof BudgetStop)) notes.push(`A group of ${w.batch.length} candidates could not be evaluated: ${errorMessage(error).split("\n")[0]}`);
             for (const i of w.batch) failedIds.add(candidates[i].id.value);
+          } finally {
+            explain.requests += gate.attempts;
+            gate.release();
           }
         }
         explain.tokens = { input: llm.usage.input, output: llm.usage.output };
@@ -292,16 +338,16 @@ export async function ask(store: Store, request: AskRequest, settings: Settings,
         });
         const perJudgment = tokens(question) + 150;
         const estimateIn = uncached.reduce((sum, i) => sum + inputTokens[i] + perJudgment, 0);
-        const approved = await approve(priceOf(estimateIn, uncached.length * 5, [judge.pricing]), uncached.length, judge.model);
+        const approved = await approve(priceOf(estimateIn, uncached.length * 5, judge.pricing), uncached.length, judge.model);
+        const budget = new Budget(approved);
         let next = 0;
         const worker = async () => {
           while (next < uncached.length) {
             const i = uncached[next++];
-            const spent = judge.usage.cost || priceOf(judge.usage.input, judge.usage.output, [judge.pricing]);
-            if (approved !== undefined && spent !== undefined && spent >= approved) { failedIds.add(candidates[i].id.value); continue; }
-            explain.requests++;
+            // Each attempt, fallbacks included, reserves its cost at the chain's highest price before it starts.
+            const gate = budget.gate(priceOf(inputTokens[i] + perJudgment, 5, judge.pricing) ?? 0);
             try {
-              const answer = await judge.classify(question, inputs[i]);
+              const answer = await judge.classify(question, inputs[i], gate);
               if (!classifications.includes(answer.class)) throw new InvalidReply("Judgment returned an unknown class");
               if (!explain.models.includes(answer.model)) explain.models.push(answer.model);
               const value = { class: answer.class, confidence: answer.confidence };
@@ -309,7 +355,10 @@ export async function ask(store: Store, request: AskRequest, settings: Settings,
               classes.set(candidates[i].id.value, value);
             } catch (error) {
               failedIds.add(candidates[i].id.value);
-              if (notes.length < 5) notes.push(`A judgment failed: ${errorMessage(error).split("\n")[0]}`);
+              if (!(error instanceof BudgetStop) && notes.length < 5) notes.push(`A judgment failed: ${errorMessage(error).split("\n")[0]}`);
+            } finally {
+              explain.requests += gate.attempts;
+              gate.release();
             }
           }
         };

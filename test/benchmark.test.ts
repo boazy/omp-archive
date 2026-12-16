@@ -64,7 +64,7 @@ test("model engines run cold then warm on a temporary cache and count false posi
   let calls = 0;
   // A judge that calls everything about desks direct: right for the desk cases, wrong for the missing desk mat.
   const judge: JudgeEvaluator = {
-    model, pricing: { model, known: true, input: 0, output: 0 }, usage: { input: 0, output: 0, cost: 0 },
+    model, pricing: [{ model, known: true, input: 0, output: 0 }], usage: { input: 0, output: 0, cost: 0 },
     async classify(question, fact) {
       calls++;
       const value: Classification = /desk/i.test(question) && /desk/i.test(fact.content) && fact.kind !== "recommendation" ? "direct" : "irrelevant";

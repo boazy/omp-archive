@@ -40,17 +40,22 @@ afterAll(() => { store.close(); rmSync(dir, { recursive: true, force: true }); }
 const priced: Pricing = { model, known: true, input: 0.1, output: 0.1 };
 
 /** Fake evaluators: "chosen" is direct, "maybe" an alternative, everything else irrelevant. */
-function fakes(options: { pricing?: Pricing; costPerCall?: number; approve?: boolean; cache?: SearchCache; failIds?: string[] } = {}) {
-  const calls = { llm: 0, judge: 0, opened: [] as string[], prompts: [] as string[] };
+function fakes(options: { pricing?: Pricing[]; costPerCall?: number; approve?: boolean; cache?: SearchCache; failIds?: string[];
+  /** Provider attempts per judgment: earlier ones fail and bill, as a fallback chain does. */
+  attempts?: number; deferBilling?: boolean } = {}) {
+  const calls = { llm: 0, judge: 0, attempts: 0, opened: [] as string[], prompts: [] as string[], maxInFlight: 0 };
+  let inFlight = 0;
   const classify = (content: string): Classification => content.includes("chosen") ? "direct" : content.includes("maybe") ? "alternative" : "irrelevant";
   const usage = { input: 0, output: 0, cost: 0 };
   const llm: LlmEvaluator = {
-    pricing: [options.pricing ?? priced], usage,
-    async complete(_, input, decode) {
+    pricing: options.pricing ?? [priced], usage,
+    async complete(_, input, decode, gate) {
+      gate?.admit();
       calls.llm++;
       calls.prompts.push(input);
       usage.input += 100;
       usage.cost += options.costPerCall ?? 0;
+      gate?.record(options.costPerCall ?? 0);
       const { facts } = JSON.parse(input) as { facts: { id: string; content: string }[] };
       const results = facts.filter(f => classify(f.content) !== "irrelevant" || options.failIds?.includes(f.id))
         .map(f => ({ id: options.failIds?.includes(f.id) ? "zzz" : f.id, class: classify(f.content) }));
@@ -59,10 +64,20 @@ function fakes(options: { pricing?: Pricing; costPerCall?: number; approve?: boo
     close() {},
   };
   const judge: JudgeEvaluator = {
-    model, pricing: options.pricing ?? priced, usage,
-    async classify(_, fact) {
+    model, pricing: options.pricing ?? [priced], usage,
+    async classify(_, fact, gate) {
       calls.judge++;
-      usage.cost += options.costPerCall ?? 0;
+      for (let attempt = 1; attempt <= (options.attempts ?? 1); attempt++) {
+        gate.admit();
+        calls.attempts++;
+        calls.maxInFlight = Math.max(calls.maxInFlight, ++inFlight);
+        // Billing arrives only after every concurrent worker has started its own attempt: each worker
+        // reaches its first await within microtasks, so waiting for the next event-loop turn lets all of them admit first.
+        if (options.deferBilling) await new Promise(resolve => setImmediate(resolve));
+        inFlight--;
+        usage.cost += options.costPerCall ?? 0;
+        gate.record(options.costPerCall ?? 0);
+      }
       return { class: classify(fact.content), confidence: 0.9, model };
     },
     close() {},
@@ -146,7 +161,7 @@ describe("explicit engines", () => {
 });
 
 describe("cost guard", () => {
-  const expensive: Pricing = { model, known: true, input: 1000, output: 1000 };
+  const expensive: Pricing[] = [{ model, known: true, input: 1000, output: 1000 }];
 
   test("an estimate over the limit needs approval and fails clearly without it", async () => {
     const { calls, deps } = fakes({ pricing: expensive });
@@ -159,7 +174,7 @@ describe("cost guard", () => {
   });
 
   test("an unknown price is limited by candidate count", async () => {
-    const unknown: Pricing = { model, known: false, input: 0, output: 0 };
+    const unknown: Pricing[] = [{ model, known: false, input: 0, output: 0 }];
     const strict = Settings.parse({ search: { autoDeepLimit: 0, maxUnpricedCandidates: 100 } });
     await expect(ask(store, request("Which clay one?"), strict, fakes({ pricing: unknown }).deps)).rejects.toThrow("maxUnpricedCandidates");
     expect((await ask(store, request("Which iron one?"), strict, fakes({ pricing: unknown }).deps)).complete).toBe(true);
@@ -168,8 +183,33 @@ describe("cost guard", () => {
   test("reported spending stops the run at the approved limit and marks it incomplete", async () => {
     const { calls, deps } = fakes({ costPerCall: 0.05 });
     const result = await ask(store, request("Which clay one?", { engine: "judge" }), Settings.parse({ search: { autoDeepLimit: 0, judge: { concurrency: 1 } } }), deps);
-    expect(calls.judge).toBe(2);
+    expect(calls.attempts).toBe(2);
     expect(result).toMatchObject({ complete: false, evaluated: 2, failed: 99 });
+  });
+
+  test("an expensive fallback is priced into the estimate, so the run needs approval", async () => {
+    const cheap = { model, known: true, input: 0.01, output: 0.01 };
+    const pricey = { model: ModelId.parse("example/large"), known: true, input: 50, output: 50 };
+    // Priced at the primary alone this run would fit the $0.10 limit.
+    await expect(ask(store, request("Which iron one?", { engine: "judge" }), noAutoDeep, fakes({ pricing: [cheap, pricey] }).deps))
+      .rejects.toThrow("Nothing was sent");
+  });
+
+  test("16 concurrent workers with unbilled fallback attempts never commit more than the approved amount", async () => {
+    // Approval covers 1.25 times one attempt per judgment. Every judgment here needs two billed
+    // attempts (primary, then fallback), and no bill arrives until all running workers have started.
+    // Unreported costs keep their estimate. Without reservations, workers would keep starting while
+    // earlier attempts were unbilled, overshooting by up to a full round of 16.
+    const pricey: Pricing[] = [{ model, known: true, input: 50, output: 50 }];
+    const { calls, deps } = fakes({ pricing: pricey, approve: true, attempts: 2, deferBilling: true });
+    const settings = Settings.parse({ search: { autoDeepLimit: 0, judge: { concurrency: 16 } } });
+    const result = await ask(store, request("Which iron one?", { engine: "judge" }), settings, deps);
+    expect(calls.maxInFlight).toBe(16);
+    // 100 judgments at 1.25 attempts each fit in the approval; per-fact estimates differ slightly.
+    expect(calls.attempts).toBeGreaterThan(110);
+    expect(calls.attempts).toBeLessThanOrEqual(127);
+    expect(result).toMatchObject({ complete: false });
+    expect(result.explain.requests).toBe(calls.attempts);
   });
 });
 

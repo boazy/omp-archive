@@ -243,6 +243,23 @@ describe("createComplete", () => {
 		expect(failure.message).not.toContain("private text");
 	});
 
+	test("each attempt passes the gate, and a refusal stops before the fallback is sent", async () => {
+		const backend = fakeBackend({}, [haiku, flash], {
+			send: async m => ({ ...reply(m.id === haiku.id ? "" : "ok", m.id === haiku.id ? "error" : "stop", "overloaded"),
+				usage: { input: 10, output: 1, cost: { total: 0.01 } } }) as AssistantMessage,
+		});
+		const complete = createComplete(resolveCandidates(chain, backend), backend);
+		const events: string[] = [];
+		const refuseSecond = { admit() { if (events.includes("admit")) throw new Error("over budget"); events.push("admit"); }, record(cost: number) { events.push(`record ${cost}`); } };
+		await expect(complete("s", "i", String, refuseSecond)).rejects.toThrow("over budget");
+		expect(events).toEqual(["admit", "record 0.01"]);
+		expect(backend.sent.map(s => s.model)).toEqual(["anthropic/claude-haiku-4-5"]);
+		const allow = { admit() { events.push("admit"); }, record(cost: number) { events.push(`record ${cost}`); } };
+		events.length = 0;
+		expect((await complete("s", "i", String, allow)).value).toBe("ok");
+		expect(events).toEqual(["admit", "record 0.01", "admit", "record 0.01"]);
+	});
+
 	test("an aborted reply stops the chain", async () => {
 		const backend = fakeBackend({}, [haiku, flash], { send: async () => reply("", "aborted") });
 		const complete = createComplete(

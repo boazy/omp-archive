@@ -23,8 +23,20 @@ import {
 } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { type Complete, InvalidReply, ModelId, type ModelPlan, type Selector } from "./domain";
 
+/**
+ * Admission for each provider attempt, fallbacks included. `admit` throws to stop before a request is
+ * sent; `record` receives the cost a finished attempt reported (0 when the provider reports none).
+ */
+export interface AttemptGate {
+	admit(): void;
+	record(cost: number): void;
+}
+
+export type GatedComplete = <T>(system: string, input: string, decode: (text: string) => T, gate?: AttemptGate) =>
+	Promise<{ value: T; model: ModelId }>;
+
 export interface ModelClient {
-	complete: Complete;
+	complete: GatedComplete;
 	/** Prices of every candidate in attempt order, so a budget check can assume the most expensive fallback. */
 	pricing: Pricing[];
 	/** Tokens and billed cost of every reply so far, including replies that failed validation. */
@@ -238,12 +250,14 @@ function responseText(message: AssistantMessage): string {
 }
 
 /** Try the next configured candidate if the reply fails this operation's validation. */
-export function createComplete(candidates: readonly Candidate[], backend: ModelBackend, usage?: Usage): Complete {
-	return async (system, input, decode) => {
+export function createComplete(candidates: readonly Candidate[], backend: ModelBackend, usage?: Usage): GatedComplete {
+	return async (system, input, decode, gate) => {
 		const request = { system: redactCredentials(system), input: redactCredentials(input) };
 		const attempts: { model: ModelId; reason: string }[] = [];
 		for (const c of candidates) {
 			let response: AssistantMessage | undefined;
+			// Outside the attempt's failure handling: a refusal ends the completion instead of trying the next model.
+			gate?.admit();
 			try {
 				response = await backend.send(c.model, { ...request, thinkingLevel: c.thinkingLevel });
 			} catch (error) {
@@ -254,6 +268,7 @@ export function createComplete(candidates: readonly Candidate[], backend: ModelB
 				attempts.push({ model: c.id, reason: "no usable credential" });
 				continue;
 			}
+			gate?.record(response.usage?.cost?.total ?? 0);
 			if (usage && response.usage) {
 				usage.input += response.usage.input;
 				usage.output += response.usage.output;

@@ -714,7 +714,7 @@ benchmark.command("validate")
 
 outputOptions(benchmark.command("run")
   .summary("Run a benchmark and report retrieval metrics")
-  .description("Rank locally by default, which measures retrieval alone: automatic whole-scope evaluation is off, so misses count. Choose a model engine explicitly with -e to measure direct-answer precision and recall as well as retrieval at the file's result limit. Semantic and hybrid retrieval embed the benchmark archive in memory with the installed local model; nothing is written. One budget covers all cases, scales and cache passes. The file can lower your spending and concurrency limits, never raise them. Runs with a model engine or semantic retrieval use in-memory caches for cold and warm passes unless disabled. Truncated cases are marked partial. Failed evaluations do not score and cause a nonzero exit.")
+  .description("Measure retrieval at the file's result limit. All engines skip automatic deep search so misses count. Only cases marked deep evaluate the entire scope. The default direct engine ranks locally. Use -e to choose a model evaluator. Semantic runs build an in-memory index with the installed model. One budget covers all cases, scales and cache passes. A file may lower your spending and concurrency limits, never raise them. Failed cases do not score and cause a nonzero exit.")
   .argument("<file>", "Benchmark TOML file", nonempty)
   .addOption(new Option("-e, --engine <engine>", "Engine for every case").choices(engines))
   .addOption(new Option("-R, --retrieval <mode>", "Retrieval for every case; default: the file's, else keyword").choices(retrievals))

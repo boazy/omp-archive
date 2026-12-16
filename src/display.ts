@@ -406,11 +406,14 @@ function renderEmbeddingStatus(s: EmbeddingStatusView, width: number) {
 
 export function renderBenchmark(report: BenchmarkReport) {
   const pct = (value: number | null) => value === null ? "n/a" : `${Math.round(value * 100)}%`;
-  const lines = [`Benchmark ${inline(report.name)} · ${report.engine} · ${report.retrieval} retrieval${report.complete ? "" : " (partial)"}`];
+  const lines = [`Benchmark ${inline(report.name)} · requested ${report.engine} engine / ${report.retrieval} retrieval${report.complete ? "" : " (partial)"}`];
   if (report.retrievalNote) lines.push(`Keyword retrieval only: ${inline(report.retrievalNote)}`);
   if (report.semantic) {
     const s = report.semantic;
-    lines.push(`Semantic index: ${s.precision} vectors, model loaded in ${s.modelLoadMs} ms`);
+    lines.push(`Semantic index: ${s.model} (${s.weights} weights, ${s.precision} vectors), loaded in ${s.modelLoadMs} ms`,
+      `Profile: ${s.profile}`,
+      `Candidates: ${report.search.semantic.candidateLimit} retrieved, ${report.search.semantic.evaluationLimit} extra for auto evaluation`,
+      `Fusion: k=${report.search.hybrid.rrfConstant}, keyword=${report.search.hybrid.keywordWeight}, semantic=${report.search.hybrid.semanticWeight}`);
     for (const i of s.indexes) {
       lines.push(`  ${inline(i.scale ?? "Base")}: ${plural(i.documents, "document")}, ${count(i.rows)} rows, ${(i.bytes / 1024).toFixed(1)} KiB, `
         + `${count(i.embedded)} texts embedded in ${i.buildMs} ms`);
@@ -419,6 +422,11 @@ export function renderBenchmark(report: BenchmarkReport) {
   for (const s of report.summary) {
     lines.push("", `${inline(s.scale ?? "Base")} · ${s.pass}`, ...fields([
       ["Cases", `${s.cases} total, ${s.errors} failed, ${s.truncated} truncated`],
+      ["Retrieval used", `keyword ${s.modes.retrieval.keyword}, semantic ${s.modes.retrieval.semantic}, hybrid ${s.modes.retrieval.hybrid}`],
+      ["Engine used", `direct ${s.modes.engines.direct}, smol ${s.modes.engines.smol}, judge ${s.modes.engines.judge}`],
+      ["Deep cases", s.modes.deep ? count(s.modes.deep) : null],
+      ["Semantic skipped", s.modes.semanticSkipped ? count(s.modes.semanticSkipped) : null],
+      ["Mode unknown", s.modes.unknown ? count(s.modes.unknown) : null],
       ["Candidates", `${s.failedCandidates} failed, ${s.skippedCandidates} skipped`],
       [`Retrieval @${report.k}`, `recall ${pct(s.recallAtK)}, precision ${pct(s.precisionAtK)}, MRR ${s.mrr?.toFixed(3) ?? "n/a"}`],
       ["Recall @50", pct(s.recallAt50)],
@@ -427,6 +435,7 @@ export function renderBenchmark(report: BenchmarkReport) {
       ["Sources covered", pct(s.evidence)],
       ["Direct answers", `recall ${pct(s.directRecall)}, precision ${pct(s.directPrecision)}`],
       ["Unanswerable", `${pct(s.unanswerableCorrect)} (${plural(s.unanswerableCases, "scored case")})`],
+      ["No retrieval hits", s.unanswerableEmptyCases ? `${pct(s.unanswerableEmpty)} of ${plural(s.unanswerableEmptyCases, "unanswerable case")}` : null],
       ["False positives", s.errors === s.cases ? "n/a" : count(s.falsePositives)],
       ["Mean time", s.latencyMs === null ? "n/a" : `${Math.round(s.latencyMs)} ms`],
       ["Usage", `${plural(s.requests, "request")}, ${count(s.cacheHits)} cached, ${count(s.tokens.input)} tokens in, ${count(s.tokens.output)} out`],

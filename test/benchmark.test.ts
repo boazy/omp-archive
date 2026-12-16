@@ -2,7 +2,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { AskDeps, Classification, FactInput, JudgeEvaluator } from "../src/ask";
+import { ask, type AskDeps, type Classification, type FactInput, type JudgeEvaluator } from "../src/ask";
 import { BenchmarkArchive, BenchmarkFile, checkReferences, loadBenchmark, runBenchmark } from "../src/benchmark";
 import { Settings } from "../src/config";
 import { renderBenchmark } from "../src/display";
@@ -10,6 +10,7 @@ import { openEmbedder } from "../src/embed-client";
 import { EntryId, ModelId, SessionId, type Message } from "../src/domain";
 import { FactSlug, SessionSlug } from "../src/ids";
 import { preserve } from "../src/preserve";
+import { memoryReader } from "../src/semantic";
 import { Store } from "../src/store";
 
 const publicFile = join(import.meta.dir, "../benchmarks/public.toml");
@@ -87,7 +88,8 @@ test("the public benchmark resolves every reference and measures keyword retriev
   expect(report.cases.every(c => !c.error && c.engine === "direct" && c.pass === "uncached" && c.requests === 0)).toBe(true);
   const [summary] = report.summary;
   expect(summary).toMatchObject({ cases: 15, errors: 0, truncated: 0, unanswerableCorrect: null, unanswerableCases: 0, directPrecision: null,
-    requests: 0, cost: { reportedUsd: 0, unreportedRequests: 0, estimatedUsd: 0, unknownCases: 0 }, cacheHits: 0 });
+    requests: 0, cost: { reportedUsd: 0, unreportedRequests: 0, estimatedUsd: 0, unknownCases: 0 }, cacheHits: 0,
+    modes: { retrieval: { keyword: 15, semantic: 0, hybrid: 0 }, engines: { direct: 15, smol: 0, judge: 0 }, deep: 0, semanticSkipped: 0, unknown: 0 } });
   // Local ranking no longer lists the whole small scope, so cases whose words miss (plural "backups",
   // "order" against "ordered") count as misses: those are what semantic retrieval is for.
   expect(summary.recallAtK).toBeCloseTo(2 / 3, 10);
@@ -117,6 +119,83 @@ test("hybrid retrieval embeds the benchmark archive in memory and finds evidence
   }
 });
 
+/** The kitchen archive with two more kettle facts and an armchair purchase that shares no word with kettle questions. */
+const furnished = (overrides: Record<string, unknown>) => {
+  const base = kitchen().sessions[0];
+  return kitchen({ sessions: [{ ...base, facts: [...base.facts,
+    { slug: "kettle-price", kind: "finding", subject: "Kettle", content: "The steel kettle cost forty euros.", sources: ["k3"] },
+    { slug: "kettle-size", kind: "finding", subject: "Kettle", content: "The kettle holds one litre.", sources: ["k3"] },
+    { slug: "seat-buy", kind: "user_action", subject: "Study", content: "Purchased an armchair.", sources: ["k3"] }] }], ...overrides });
+};
+
+test("direct hybrid ranking scores the first K results a search showing K results returns", async () => {
+  process.env.OMPA_EMBED_WORKER = join(import.meta.dir, "fixtures/fake-worker.ts");
+  // Keywords dominate fusion, so the armchair, the best semantic match, ranks last unless the fused head protects it.
+  const settings = Settings.parse({ embedding: { enabled: true }, search: { autoDeepLimit: 0, semantic: { minSimilarity: 0 }, hybrid: { keywordWeight: 10 } } });
+  const question = "Which kettle or seat was bought?";
+  const bench = furnished({ limit: 4, cases: [{ id: "seat", question, relevant: ["kettle-choice/seat-buy"], direct: ["kettle-choice/seat-buy"] }] });
+  const file = join(dir, "furnished.toml");
+  const archive = await BenchmarkArchive.open(bench, file);
+  const embedder = await openEmbedder(settings);
+  try {
+    const reader = await memoryReader(archive.store, settings, embedder, settings.embedding.index.precision, new Map());
+    const seat = archive.store.fact("kettle-choice/seat-buy").id.value;
+    const rankOf = async (limit: number) => {
+      const result = await ask(archive.store, { question, keywords: [], filters: {}, engine: "direct", retrieval: "hybrid", deep: false, context: false, limit },
+        settings, { ...noModels, semantic: { cache: false, reader, embedder } });
+      return result.results.findIndex(r => r.fact.id.value === seat);
+    };
+    try {
+      expect(await rankOf(4)).toBe(3);
+      // Fusing every candidate without the head pushes it out of the first four.
+      expect(await rankOf(Number.MAX_SAFE_INTEGER)).toBeGreaterThan(3);
+    } finally {
+      reader.close();
+    }
+    const report = await runBenchmark(bench, file, { cache: false, settings, retrieval: "hybrid", deps: noModels, openEmbedder: () => openEmbedder(settings) });
+    expect(report.cases[0]).toMatchObject({ retrieval: "hybrid", engine: "direct", deep: false, recallAtK: 1, reciprocalRank: 0.25, retrievalReason: null });
+    expect(report.search.hybrid).toEqual({ keywordWeight: 10, semanticWeight: 1, rrfConstant: 60 });
+    expect(report.semantic).toMatchObject({ dimensions: 384, model: settings.embedding.model.name });
+  } finally {
+    archive.close();
+    await embedder.close();
+    delete process.env.OMPA_EMBED_WORKER;
+  }
+});
+
+test("a model engine evaluates what semantic retrieval found, and a case's explicit deep evaluation is labeled as skipping it", async () => {
+  process.env.OMPA_EMBED_WORKER = join(import.meta.dir, "fixtures/fake-worker.ts");
+  // Only the nearest neighbour is a candidate, so the judge sees exactly what semantic retrieval chose.
+  const settings = Settings.parse({ embedding: { enabled: true }, search: { semantic: { minSimilarity: 0, candidateLimit: 1 } } });
+  const seen: string[] = [];
+  const { deps } = scriptedJudge((_, fact) => { seen.push(fact.content); return /armchair/.test(fact.content) ? "direct" : "irrelevant"; });
+  const seat = { question: "Which seat was bought?", relevant: ["kettle-choice/seat-buy"], direct: ["kettle-choice/seat-buy"] };
+  const bench = furnished({ cases: [{ id: "seat", ...seat }, { id: "seat-deep", ...seat, deep: true }] });
+  try {
+    const report = await runBenchmark(bench, join(dir, "furnished.toml"), { engine: "judge", cache: false, settings, retrieval: "semantic", deps,
+      openEmbedder: () => openEmbedder(settings) });
+    expect(report.search.autoDeepLimit).toBe(0);
+    const [plain, deep] = report.cases;
+    expect(plain).toMatchObject({ engine: "judge", retrieval: "semantic", deep: false, candidates: 1, recallAtK: 1, directRecall: 1, retrievalReason: null,
+      models: [String(model)] });
+    expect(deep).toMatchObject({ engine: "judge", retrieval: "keyword", deep: true, candidates: 6, directRecall: 1 });
+    expect(deep.retrievalReason).toContain("Deep evaluation");
+    expect(seen.slice(0, 1)).toEqual(["Purchased an armchair."]);
+    expect(seen).toHaveLength(7);
+    expect(report.summary[0].modes).toEqual({ retrieval: { keyword: 1, semantic: 1, hybrid: 0 }, engines: { direct: 0, smol: 0, judge: 2 }, deep: 1,
+      semanticSkipped: 1, unknown: 0 });
+  } finally {
+    delete process.env.OMPA_EMBED_WORKER;
+  }
+});
+
+test("direct ranking scores an unanswerable case by whether retrieval returned any candidate", async () => {
+  const report = await runBenchmark(kitchen(), "kitchen.toml", { cache: false, deps: noModels });
+  expect(report.cases.map(c => [c.id, c.unanswerableEmpty, c.unanswerableCorrect]))
+    .toEqual([["kettle", null, null], ["no-toaster", false, null], ["no-car", true, null]]);
+  expect(report.summary[0]).toMatchObject({ unanswerableEmpty: 0.5, unanswerableEmptyCases: 2, unanswerableCorrect: null, unanswerableCases: 0 });
+});
+
 test("a file rejects duplicate, contradictory and unreachable labels and settings that would raise the user's limits", async () => {
   const problems = (overrides: Record<string, unknown>) => {
     const parsed = BenchmarkFile.safeParse({ ...kitchen(), ...overrides });
@@ -131,6 +210,7 @@ test("a file rejects duplicate, contradictory and unreachable labels and setting
   expect(problems({ limit: 1, cases: [kettle] })).toEqual(["Lists 2 relevant facts, more than limit (1) can show"]);
   expect(problems({ search: { judge: { model: "paid/large" } } })).not.toEqual([]);
   expect(problems({ search: { maxCostUsd: -1 } })).not.toEqual([]);
+  expect(problems({ search: { autoDeepLimit: 500 } })).toEqual([expect.stringContaining("set deep = true on a case")]);
   const file = join(dir, "broken.toml");
   writeFileSync(file, "name = ");
   await expect(loadBenchmark(file)).rejects.toThrow("is not valid TOML");
@@ -196,14 +276,17 @@ test("model engines run cold then warm and measure classes against the labels", 
 
 test("failed evaluations are errors with no scores, never a perfect result", async () => {
   const { deps } = scriptedJudge(() => new Error("provider unavailable"));
-  const report = await runBenchmark(kitchen(), "kitchen.toml", { engine: "judge", cache: false, deps });
+  // Both cases have keyword candidates; a case without candidates sends nothing, so nothing can fail.
+  const report = await runBenchmark(kitchen({ cases: kitchen().cases.slice(0, 2) }), "kitchen.toml", { engine: "judge", cache: false, deps });
   expect(report.complete).toBe(false);
   for (const c of report.cases) {
     expect(c.error).toMatch(/^\d+ of \d+ candidate evaluations failed or stopped at the cost limit$/);
-    expect(c).toMatchObject({ pass: "uncached", recallAtK: null, falsePositives: null, unanswerableCorrect: null, directRecall: null });
+    expect(c).toMatchObject({ pass: "uncached", recallAtK: null, falsePositives: null, unanswerableCorrect: null, unanswerableEmpty: null, directRecall: null,
+      engine: "judge", retrieval: "keyword" });
   }
   const [summary] = report.summary;
-  expect(summary).toMatchObject({ cases: 3, errors: 3, recallAtK: null, mrr: null, unanswerableCorrect: null, unanswerableCases: 0, falsePositives: 0 });
+  expect(summary).toMatchObject({ cases: 2, errors: 2, recallAtK: null, mrr: null, unanswerableCorrect: null, unanswerableCases: 0, falsePositives: 0,
+    modes: { retrieval: { keyword: 2, semantic: 0, hybrid: 0 }, engines: { direct: 0, smol: 0, judge: 2 }, unknown: 0 } });
   expect(summary.failedCandidates).toBeGreaterThan(0);
 });
 
@@ -236,16 +319,22 @@ test("a file's model engine needs the command to name it", async () => {
 });
 
 test("the user's spending, concurrency and cache settings bound the run; the file can only lower them", async () => {
-  const strict = Settings.parse({ search: { maxCostUsd: 0, judge: { concurrency: 1 }, cache: { enabled: false } } });
-  const lenient = { search: { maxCostUsd: 1000, judge: { concurrency: 64 } } };
+  const strict = Settings.parse({ search: { maxCostUsd: 0, judge: { concurrency: 1 }, cache: { enabled: false }, semantic: { evaluationLimit: 10 } } });
+  const lenient = { search: { maxCostUsd: 1000, judge: { concurrency: 64 }, semantic: { evaluationLimit: 50 } }, cases: kitchen().cases.slice(0, 2) };
   const priced = scriptedJudge(kettleRule, 1000);
   const refused = await runBenchmark(kitchen(lenient), "kitchen.toml", { engine: "judge", cache: true, settings: strict, deps: priced.deps });
   expect(priced.state.sent).toBe(0);
-  expect(refused.cases.every(c => c.error && c.pass === "uncached")).toBe(true);
+  // A refused approval fails the search before it reports how it ran, so its modes stay unknown.
+  expect(refused.cases.every(c => c.error && c.pass === "uncached" && c.engine === null && c.retrieval === null)).toBe(true);
+  expect(refused.summary[0].modes.unknown).toBe(2);
+  expect(refused.search).toMatchObject({ maxCostUsd: 0, judge: { concurrency: 1 }, semantic: { evaluationLimit: 10 }, cache: { enabled: false } });
   const free = scriptedJudge(kettleRule);
   const report = await runBenchmark(kitchen(lenient), "kitchen.toml", { engine: "judge", cache: true, settings: strict, deps: free.deps });
   expect(report.cases.every(c => !c.error && c.pass === "uncached")).toBe(true);
   expect(free.state.peak).toBe(1);
+  const lower = await runBenchmark(kitchen({ ...lenient, search: { semantic: { evaluationLimit: 5 } } }), "kitchen.toml",
+    { engine: "judge", cache: false, settings: strict, deps: free.deps });
+  expect(lower.search.semantic.evaluationLimit).toBe(5);
 });
 
 test("a local rank cut is reported as truncation, not as a model error", async () => {

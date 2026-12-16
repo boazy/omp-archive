@@ -127,7 +127,7 @@ async function main() {
         let knowledge: Knowledge | undefined;
         if (complete) {
           try {
-            knowledge = await extract(saved, settings.extraction.chunkBytes, complete, info.title);
+            knowledge = await extract(saved, settings.extraction.chunkBytes, complete, info.title, store!.previousFacts(info.id));
           } catch (error) {
             // The messages are saved and earlier facts stay. Only 'ompa fact rebuild --failed' retries the extraction.
             if (!store!.current(info, false)) save();

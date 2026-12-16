@@ -35,7 +35,7 @@ export async function rebuildFacts(store: Store, selection: RebuildSelection, se
     let requests = 0;
     let inputTokens = 0;
     for (const target of targets) {
-      const estimate = estimateExtraction(store.archivedMessages(target.id), budget, target.title);
+      const estimate = estimateExtraction(store.archivedMessages(target.id), budget, target.title, store.previousFacts(target.id));
       requests += estimate.requests;
       inputTokens += estimate.inputTokens;
     }
@@ -82,7 +82,7 @@ export async function rebuildFacts(store: Store, selection: RebuildSelection, se
       const label = `[${index + 1}/${targets.length}] ${target.slug}`;
       progress(`${label}: extracting…`);
       try {
-        const knowledge = await extract(store.archivedMessages(target.id), budget, complete, target.title);
+        const knowledge = await extract(store.archivedMessages(target.id), budget, complete, target.title, store.previousFacts(target.id));
         const result = store.rebuild(target.id, knowledge);
         if (options.text) {
           if (!options.quiet) console.log(`Rebuilt ${target.slug}: ${plural(knowledge.facts.length, "fact")} (${result.kept} kept, ${result.added} new, ${result.retired} retired)`);

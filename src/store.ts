@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { EntryId, type Conversation, type Message, type ModelId, SessionId } from "./domain";
-import { promptVersion, type Fact, type Knowledge, type RelationType } from "./extract";
+import { promptVersion, type Fact, type Knowledge, type PriorFact, type RelationType } from "./extract";
 import { FactId, factSlug, type FactSlug, type SessionSlug, titleSlugs } from "./ids";
 import type { SavedMessage } from "./preserve";
 import type { DateRange } from "./dates";
@@ -394,6 +394,15 @@ export class Store {
       FROM sessions s WHERE ${where} ORDER BY created,id`).all(...where.params);
   }
 
+  /** Only active claims from this session can be reused by a new extraction. */
+  previousFacts(session: SessionId): PriorFact[] {
+    return this.db.query<Omit<PriorFact, "id" | "sources"> & { public: number; sources: string }, [string]>(
+      `SELECT f.public,f.kind,f.content,f.subject,f.status,
+       (SELECT json_group_array(m.entry) FROM fact_sources fs JOIN messages m ON m.id=fs.message WHERE fs.fact=f.id) sources
+       FROM facts f WHERE f.session=? AND f.retired IS NULL ORDER BY f.public`).all(session)
+      .map(({ public: number, sources, ...claim }) => ({ ...claim, id: FactId.of(number), sources: JSON.parse(sources) }));
+  }
+
   /** A session's archived messages, parents before children, as extraction reads them. */
   archivedMessages(session: SessionId): Message[] {
     return this.db.query<Message, [string]>("SELECT entry id,parent,timestamp,role,body text FROM messages WHERE session=? ORDER BY rowid")
@@ -418,8 +427,8 @@ export class Store {
     db.run("DELETE FROM session_tags WHERE session=?", [session]);
     for (const tag of knowledge.tags) db.run("INSERT OR IGNORE INTO session_tags VALUES(?,?)", [session, tag]);
 
-    type Old = { id: number; kind: string; content: string; sources: string };
-    const old = db.query<Old, [string]>(`SELECT f.id,f.kind,f.content,
+    type Old = { id: number; public: number; kind: string; content: string; sources: string };
+    const old = db.query<Old, [string]>(`SELECT f.id,f.public,f.kind,f.content,
         (SELECT json_group_array(m.entry) FROM fact_sources fs JOIN messages m ON m.id=fs.message WHERE fs.fact=f.id) sources
       FROM facts f WHERE f.session=? AND f.retired IS NULL`).all(session)
       .map(row => ({ ...row, claim: `${row.kind}\n${normalizeClaim(row.content)}`, entries: new Set<string>(JSON.parse(row.sources)) }));
@@ -444,10 +453,26 @@ export class Store {
       if (rivals.length === 1) { matches.set(index, candidates[0]); unused.delete(candidates[0]); }
     });
 
+    // Explicit comparisons come only from prior claims shown on the same branch.
+    // Never infer a replacement from shared sources: a single message may make several unrelated claims.
+    const byPublic = new Map(old.map(o => [o.public, o]));
+    const declared = knowledge.lineage ?? [];
+    const forward = Map.groupBy(declared, edge => edge.prior.value);
+    const backward = Map.groupBy(declared, edge => edge.index);
+    for (const edge of declared) {
+      const before = byPublic.get(edge.prior.value);
+      const after = incoming[edge.index];
+      if (!before || !after || !overlaps(before.entries, after.entries)) throw new Error("Stale or unrelated previous fact");
+      if (edge.type !== "same" || !unused.has(before) || matches.has(edge.index)) continue;
+      if (before.kind !== after.fact.kind || forward.get(before.public)!.length !== 1 ||
+        backward.get(edge.index)!.some(other => other.type !== "merge" && other !== edge)) continue;
+      matches.set(edge.index, before);
+      unused.delete(before);
+    }
+
     const putSource = db.query(`INSERT INTO fact_sources(fact,message)
       VALUES(?1,(SELECT id FROM messages WHERE session=?2 AND entry=?3 AND (?4 != 'decision' OR role='assistant')))`);
     const slugTaken = (slug: string) => !!db.query("SELECT 1 FROM facts WHERE session=? AND slug=?").get(session, slug);
-    const created: { id: number; entries: Set<string> }[] = [];
     const rows = incoming.map(({ fact, entries }, index) => {
       const match = matches.get(index);
       let id: number;
@@ -461,7 +486,6 @@ export class Store {
         const slug = uniqueSlug(fact.slug ?? factSlug(fact.subject), slugTaken);
         id = Number(db.run(`INSERT INTO facts(public,session,slug,kind,subject,content,reason,status,timestamp)
           VALUES(?,?,?,?,?,?,?,?,0)`, [next, session, slug, fact.kind, fact.subject, fact.content, fact.reason ?? null, fact.status]).lastInsertRowid);
-        created.push({ id, entries });
       }
       for (const entry of entries) putSource.run(id, session, entry, fact.kind);
       return id;
@@ -475,11 +499,22 @@ export class Store {
     }
     for (const retired of unused) {
       db.run("UPDATE facts SET retired=? WHERE id=?", [now, retired.id]);
-      for (const replacement of created) {
-        if (overlaps(retired.entries, replacement.entries)) db.run("INSERT OR IGNORE INTO fact_replacements VALUES(?,?)", [retired.id, replacement.id]);
+      const replacements = new Set<number>();
+      for (const edge of forward.get(retired.public) ?? []) {
+        // An explicit but ambiguous equivalence gives possible successors, not a unique ID owner.
+        if (edge.type === "same" && incoming[edge.index].fact.kind === retired.kind) replacements.add(rows[edge.index]);
+        if (edge.type === "split" && forward.get(retired.public)!.length > 1) replacements.add(rows[edge.index]);
+        if (edge.type === "merge" && (backward.get(edge.index)!.length > 1 || matches.has(edge.index))) replacements.add(rows[edge.index]);
+      }
+      // A duplicate normalized claim with ambiguous sources gets fresh IDs, not an arbitrary winner.
+      incoming.forEach((n, index) => {
+        if (n.claim === retired.claim && overlaps(retired.entries, n.entries)) replacements.add(rows[index]);
+      });
+      for (const replacement of replacements) {
+        db.run("INSERT INTO fact_replacements VALUES(?,?)", [retired.id, replacement]);
       }
     }
-    return { kept: matches.size, added: created.length, retired: unused.size };
+    return { kept: matches.size, added: rows.length - matches.size, retired: unused.size };
   }
 
   /** Recomputes evidence times, retires facts without evidence and reindexes the session. */

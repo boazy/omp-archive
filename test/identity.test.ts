@@ -81,7 +81,7 @@ test("fact numbers survive re-extraction of the same claim and are never reused"
     const changed = fact("The user chose the brass floor lamp.", ["m3"], { kind: "finding", subject: "Lamp choice" });
     store.save(session("s-1", "Reading lamp"), messages, knowledge(reworded, changed));
     expect(store.fact("1")).toMatchObject({ retired: null, content: "use a warm 2700K  floor lamp" });
-    expect(store.fact("2")).toMatchObject({ retired: expect.any(Number), replacements: [FactId.of(3)] });
+    expect(store.fact("2")).toMatchObject({ retired: expect.any(Number), replacements: [] });
     expect(store.fact("3")).toMatchObject({ slug: "lamp-choice-2", retired: null });
     expect(store.facts([], { limit: 10 }).map(f => String(f.id)).sort()).toEqual(["1", "3"]);
 
@@ -94,6 +94,75 @@ test("fact numbers survive re-extraction of the same claim and are never reused"
     expect(() => store.fact("zz")).toThrow("not found");
     expect(() => store.fact("Bad!")).toThrow("Invalid fact ID");
     expect(store.verify()).toMatchObject({ facts: 3 });
+  } finally { store.close(); }
+});
+
+test("two unrelated claims from one message do not imply a replacement", async () => {
+  const store = new Store(":memory:");
+  try {
+    const one = session("s-width", "Shelf dimensions");
+    const text = msg("u", null, "user", "It must be 40 cm wide. I prefer walnut.", 1);
+    store.save({ ...one, messages: [text] }, [await preserve(text, settings)],
+      knowledge(fact("Needs 40 cm width.", ["u"], { kind: "constraint", subject: "Width" })));
+    store.rebuild(one.id, knowledge(fact("Prefers walnut.", ["u"], { kind: "preference", subject: "Finish" })));
+    expect(store.fact("1").retired).toBeNumber();
+    expect(store.fact("1").replacements).toEqual([]);
+    expect(store.fact("2").kind).toBe("preference");
+  } finally { store.close(); }
+});
+
+test("an explicit rephrasing retains its ID, splits and merges link to verified successors", async () => {
+  const store = new Store(":memory:");
+  try {
+    const one = session("s-light", "Lighting");
+    const previous = fact("Choose a warm floor lamp with a dimmer.", ["m2"]);
+    store.save(one, await saved(), knowledge(previous));
+    const rephrase = "Use dimmable warm floor lighting.";
+    const regenerate = (claims: { content: string; prior: { id: string; type: string }[] }[]) =>
+      extract(one.messages, 65536, async (_, input, decode) => {
+        const old = JSON.parse(input).previous;
+        expect(old.every((f: { sources: string[] }) => f.sources.includes("m2"))).toBe(true);
+        return { model, value: decode(JSON.stringify({
+          summary: "Reading lights", tags: [], facts: claims.map(({ content, prior }, i) =>
+            ({ ...fact(content, ["m2"]), ref: `f${i}`, prior })),
+        })) };
+      }, one.title, store.previousFacts(one.id));
+    const changed = await regenerate([{ content: rephrase, prior: [{ id: "1", type: "same" }] }]);
+    expect(store.rebuild(one.id, changed)).toEqual({ kept: 1, retired: 0, added: 0 });
+    expect(store.fact("lighting-notes/reading-lamp").content).toBe(rephrase);
+    const parts = ["Choose warm floor lighting.", "Include a dimmer."];
+    store.rebuild(one.id, await regenerate(parts.map(content => ({ content, prior: [{ id: "1", type: "split" }] }))));
+    expect(store.fact("1").replacements.map(String)).toEqual(["2", "3"]);
+    store.rebuild(one.id, await regenerate([{ content: rephrase, prior: [{ id: "2", type: "same" }, { id: "3", type: "merge" }] }]));
+    expect(store.fact("2").retired).toBeNull();
+    expect(store.fact("3").replacements.map(String)).toEqual(["2"]);
+    await expect(regenerate([{ content: "Unrelated", prior: [{ id: "3", type: "same" }] }])).rejects.toThrow("matching evidence");
+  } finally { store.close(); }
+});
+
+test("ambiguous paraphrases keep the old claim retired with links rather than an arbitrary ID owner", async () => {
+  const store = new Store(":memory:");
+  try {
+    const one = session("s-uncertain", "Light choice");
+    store.save(one, await saved(), knowledge(fact("Recommend soft lighting.", ["m2"])));
+    const revised = knowledge(fact("Use a soft light.", ["m2"]), fact("Use gentle lighting.", ["m2", "m3"]));
+    revised.lineage = [0, 1].map(index => ({ prior: FactId.of(1), index, type: "same" }));
+    expect(store.rebuild(one.id, revised)).toEqual({ kept: 0, added: 2, retired: 1 });
+    expect(store.fact("1").replacements.map(String)).toEqual(["2", "3"]);
+    expect(store.fact("1").content).toBe("Recommend soft lighting.");
+  } finally { store.close(); }
+});
+
+test("a merge producing a new claim identifies every retired predecessor", async () => {
+  const store = new Store(":memory:");
+  try {
+    const one = session("s-merge", "Lighting");
+    store.save(one, await saved(), knowledge(fact("Use warm lighting.", ["m2"]), fact("Use a dimmer.", ["m2"])));
+    const combined = knowledge(fact("Use warm dimmable lighting.", ["m2"]));
+    combined.lineage = [1, 2].map(n => ({ prior: FactId.of(n), index: 0, type: "merge" }));
+    store.rebuild(one.id, combined);
+    expect(store.fact("1").replacements.map(String)).toEqual(["3"]);
+    expect(store.fact("2").replacements.map(String)).toEqual(["3"]);
   } finally { store.close(); }
 });
 

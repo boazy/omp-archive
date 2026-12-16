@@ -6,6 +6,7 @@ import type { AskDeps, Classification, FactInput, JudgeEvaluator } from "../src/
 import { BenchmarkArchive, BenchmarkFile, checkReferences, loadBenchmark, runBenchmark } from "../src/benchmark";
 import { Settings } from "../src/config";
 import { renderBenchmark } from "../src/display";
+import { openEmbedder } from "../src/embed-client";
 import { EntryId, ModelId, SessionId, type Message } from "../src/domain";
 import { FactSlug, SessionSlug } from "../src/ids";
 import { preserve } from "../src/preserve";
@@ -77,7 +78,7 @@ function scriptedJudge(decide: (question: string, fact: FactInput) => Classifica
 const kettleRule = (question: string, fact: FactInput): Classification => !/kettle/i.test(question) ? "irrelevant"
   : /chose|glass/i.test(fact.content) ? "direct" : "supporting";
 
-test("the public benchmark resolves every reference and ranks locally without a model", async () => {
+test("the public benchmark resolves every reference and measures keyword retrieval alone without a model", async () => {
   const bench = await loadBenchmark(publicFile);
   const archive = await BenchmarkArchive.open(bench, publicFile);
   try { expect(checkReferences(bench, archive.store)).toEqual([]); } finally { archive.close(); }
@@ -87,7 +88,33 @@ test("the public benchmark resolves every reference and ranks locally without a 
   const [summary] = report.summary;
   expect(summary).toMatchObject({ cases: 15, errors: 0, truncated: 0, unanswerableCorrect: null, unanswerableCases: 0, directPrecision: null,
     requests: 0, cost: { reportedUsd: 0, unreportedRequests: 0, estimatedUsd: 0, unknownCases: 0 }, cacheHits: 0 });
-  expect(summary.recallAtK).toBe(1);
+  // Local ranking no longer lists the whole small scope, so cases whose words miss (plural "backups",
+  // "order" against "ordered") count as misses: those are what semantic retrieval is for.
+  expect(summary.recallAtK).toBeCloseTo(2 / 3, 10);
+  expect(report.retrieval).toBe("keyword");
+  expect(report.cases.filter(c => c.recallAtK === 0).map(c => c.id).sort()).toEqual(["both-backups", "february-orders", "june-orders", "project-photo-backup"]);
+});
+
+test("hybrid retrieval embeds the benchmark archive in memory and finds evidence without shared words", async () => {
+  process.env.OMPA_EMBED_WORKER = join(import.meta.dir, "fixtures/fake-worker.ts");
+  const settings = Settings.parse({ embedding: { enabled: true }, search: { semantic: { minSimilarity: 0 } } });
+  const bench = kitchen({
+    sessions: [{ ...kitchen().sessions[0], facts: [...kitchen().sessions[0].facts,
+      { slug: "seat-buy", kind: "user_action", subject: "Study", content: "Purchased an armchair.", sources: ["k3"] }] }],
+    cases: [{ id: "seat", question: "Which seat was bought?", relevant: ["kettle-choice/seat-buy"], direct: ["kettle-choice/seat-buy"] }],
+  });
+  try {
+    const keyword = await runBenchmark(bench, join(dir, "x.toml"), { cache: true, settings, deps: noModels });
+    expect(keyword.cases[0].recallAtK).toBe(0);
+    const hybrid = await runBenchmark(bench, join(dir, "x.toml"), { cache: true, settings, retrieval: "hybrid", precision: "fp16", deps: noModels,
+      openEmbedder: () => openEmbedder(settings) });
+    expect(hybrid.semantic).toMatchObject({ precision: "fp16", indexes: [{ documents: 4, rows: 4, embedded: 4 }] });
+    expect(hybrid.cases.map(c => [c.pass, c.retrieval, c.recallAtK, c.queryCacheHit])).toEqual([["cold", "hybrid", 1, false], ["warm", "hybrid", 1, true]]);
+    expect(hybrid.cases[0].reciprocalRank).toBe(1);
+    expect(renderBenchmark(hybrid)).toContain("hybrid retrieval");
+  } finally {
+    delete process.env.OMPA_EMBED_WORKER;
+  }
 });
 
 test("a file rejects duplicate, contradictory and unreachable labels and settings that would raise the user's limits", async () => {

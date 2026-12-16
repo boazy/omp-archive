@@ -1,12 +1,13 @@
 import { z } from "zod";
 import { type AttemptSize, BudgetStop, Ledger, RunBudget } from "./budget";
 import { cacheKey, normalizeQuestion, type SearchCache } from "./cache";
-import type { Engine, Settings } from "./config";
+import type { Engine, Retrieval, Settings } from "./config";
 import { InvalidReply, type ModelId } from "./domain";
 import { errorMessage } from "./errors";
 import { FactId, filler } from "./ids";
 import type { AttemptGate, ModelClient, Pricing, Usage } from "./models";
 import { concepts } from "./query";
+import { blankExplain, describeSemantic, fuse, openRetrieval, type RetrievalExplain, type SemanticOptions } from "./semantic";
 import type { ContextView, FactFilters, FactRecord, Store } from "./store";
 
 export { type AttemptSize, BudgetStop, Ledger, RunBudget } from "./budget";
@@ -67,6 +68,8 @@ export interface AskDeps {
    * approvals and spending accumulate across them. Without it each search has its own budget.
    */
   runBudget?: RunBudget;
+  /** Local semantic retrieval: query vector caching, and an embedder or index to use instead of the configured ones. */
+  semantic?: SemanticOptions;
 }
 
 export interface AskRequest {
@@ -74,11 +77,20 @@ export interface AskRequest {
   keywords: string[];
   filters: Omit<FactFilters, "limit">;
   engine: Engine;
+  /** How candidates are found; defaults to search.retrieval. Independent of the engine. */
+  retrieval?: Retrieval;
   deep: boolean;
   context: boolean;
   limit: number;
   /** Overrides search.maxCostUsd for this run; set it on the RunBudget instead when one is shared. */
   maxCost?: number;
+}
+
+/** Where a candidate came from: 1-based ranks in each retrieval channel, and its cosine similarity. */
+export interface Match {
+  keyword: number | null;
+  semantic: number | null;
+  similarity: number | null;
 }
 
 export interface AskResult {
@@ -93,7 +105,7 @@ export interface AskResult {
   skipped: number;
   failed: number;
   counts: Record<Classification | "unclassified", number>;
-  results: { fact: FactRecord; class: Classification | null; confidence: number | null }[];
+  results: { fact: FactRecord; class: Classification | null; confidence: number | null; match: Match }[];
   relations: { from: FactId; type: string; to: FactId }[];
   notes: string[];
   context?: ContextView[];
@@ -107,6 +119,7 @@ export interface Explain {
   terms: string[];
   scopeFacts: number;
   keywordMatches: number;
+  retrieval: RetrievalExplain;
   candidates: number;
   evaluated: number;
   skipped: number;
@@ -186,29 +199,76 @@ export async function ask(store: Store, request: AskRequest, settings: Settings,
   const ranked = terms.length ? store.facts(concepts(terms, true), { ...request.filters, limit: Math.max(scope, 1) }) : [];
   const autoDeep = !request.deep && config.autoDeepLimit > 0 && scope <= config.autoDeepLimit;
   const deep = request.deep || autoDeep;
+  const requested = request.retrieval ?? config.retrieval;
+  const sizeOf = (list: FactRecord[]) => list.reduce((n, f) => n + tokens(JSON.stringify(factInput(f))), 0) + tokens(llmPrompt) + tokens(question);
+  const chooseEngine = (count: number, size: () => number): Exclude<Engine, "auto"> => {
+    if (request.engine !== "auto") return request.engine;
+    if (count <= config.directLimit) return "direct";
+    return count <= config.llmLimit && size() <= config.llmInputTokenLimit ? "smol" : "judge";
+  };
+  const notes: string[] = [];
+  const matches = new Map<number, Match>(ranked.map((f, i) => [f.id.value, { keyword: i + 1, semantic: null, similarity: null }]));
+  let retrieval = blankExplain(requested, "keyword");
+  retrieval.keywordMatches = ranked.length;
   let candidates = ranked;
+  let everything: FactRecord[] | undefined;
   if (deep) {
     const seen = new Set(ranked.map(f => f.id.value));
-    candidates = [...ranked, ...store.facts([], { ...request.filters, limit: Math.max(scope, 1) }).filter(f => !seen.has(f.id.value))];
+    everything = [...ranked, ...store.facts([], { ...request.filters, limit: Math.max(scope, 1) }).filter(f => !seen.has(f.id.value))];
+  }
+  // With deep evaluation every fact in scope goes to the model, so the order of candidates matters only
+  // when nothing evaluates them: then retrieval still ranks them, and the query is embedded.
+  const deepEngine = everything ? chooseEngine(everything.length, () => sizeOf(everything!)) : undefined;
+  if (requested !== "keyword" && everything && deepEngine !== "direct") {
+    retrieval = { ...retrieval, used: "keyword", reason: "Deep evaluation sends every fact in scope to the model, so semantic retrieval was not needed." };
+  } else if (requested !== "keyword") {
+    const opened = openRetrieval(requested, store, settings, deps.semantic ?? { cache: true });
+    if (opened.semantic) {
+      try {
+        const semantic = opened.semantic;
+        const run = semantic.facts(await semantic.query(question), request.filters, config.semantic.candidateLimit);
+        retrieval = { ...retrieval, used: opened.used };
+        describeSemantic(retrieval, semantic, run, settings);
+        if (requested === "auto" && !run.indexed) {
+          retrieval = { ...blankExplain(requested, "keyword", "No fact in scope is in the semantic index yet. Run 'ompa embedding sync'."), keywordMatches: ranked.length };
+        } else {
+          if (run.indexed < run.inScope) notes.push(`${run.inScope - run.indexed} facts in scope are not in the semantic index yet; keyword search still covers them. Run 'ompa embedding sync'.`);
+          const semanticKeys = run.hits.map(h => h.key);
+          run.hits.forEach((h, i) => {
+            const m = matches.get(h.key) ?? { keyword: null, semantic: null, similarity: null };
+            matches.set(h.key, { ...m, semantic: i + 1, similarity: Math.round(h.similarity * 10000) / 10000 });
+          });
+          const { keywordWeight, semanticWeight, rrfConstant } = config.hybrid;
+          const order = opened.used === "semantic" ? semanticKeys
+            : fuse([{ keys: ranked.map(f => f.id.value), weight: keywordWeight }, { keys: semanticKeys, weight: semanticWeight }], rrfConstant, request.limit)
+              .map(f => f.key);
+          const known = new Map((everything ?? ranked).map(f => [f.id.value, f]));
+          const fetched = new Map(store.factsByKey(order.filter(k => !known.has(k))).map(f => [f.id.value, f]));
+          candidates = order.flatMap(k => known.get(k) ?? fetched.get(k) ?? []);
+        }
+      } finally {
+        await opened.semantic.close();
+      }
+    } else {
+      retrieval = { ...retrieval, used: "keyword", reason: opened.reason };
+    }
+  }
+  if (everything) {
+    const seen = new Set(candidates.map(f => f.id.value));
+    candidates = [...candidates, ...everything.filter(f => !seen.has(f.id.value))];
   }
   const inputs = candidates.map(factInput);
   const inputTokens = inputs.map(i => tokens(JSON.stringify(i)));
   const allTokens = inputTokens.reduce((a, b) => a + b, 0) + tokens(llmPrompt) + tokens(question);
-
-  let engine: Exclude<Engine, "auto">;
-  if (request.engine !== "auto") engine = request.engine;
-  else if (candidates.length <= config.directLimit) engine = "direct";
-  else if (candidates.length <= config.llmLimit && allTokens <= config.llmInputTokenLimit) engine = "smol";
-  else engine = "judge";
+  const engine = deepEngine ?? chooseEngine(candidates.length, () => allTokens);
 
   const evaluateCount = engine === "direct" ? 0 : deep ? candidates.length : Math.min(candidates.length, config.judgeLimit);
   const skipped = engine === "direct" ? 0 : candidates.length - evaluateCount;
   const classes = new Map<number, { class: Classification; confidence: number | null }>();
   const failedIds = new Set<number>();
-  const notes: string[] = [];
   const explain: Explain = {
     engine, requestedEngine: request.engine, deep: request.deep ? "requested" : autoDeep ? "automatic" : false, terms,
-    scopeFacts: scope, keywordMatches: ranked.length, candidates: candidates.length, evaluated: 0, skipped, failed: 0, cacheHits: 0,
+    scopeFacts: scope, keywordMatches: ranked.length, retrieval, candidates: candidates.length, evaluated: 0, skipped, failed: 0, cacheHits: 0,
     requests: 0, models: [], tokens: { input: 0, output: 0 }, costUsd: { reported: null, estimated: null, unreportedRequests: 0 }, elapsedMs: 0,
   };
   if (skipped) notes.push(`Evaluated the ${evaluateCount} best-ranked of ${candidates.length} candidates. Use --deep or narrower filters to evaluate all of them.`);
@@ -339,15 +399,17 @@ export async function ask(store: Store, request: AskRequest, settings: Settings,
   const rows = candidates.map((fact, rank) => {
     const c = classes.get(fact.id.value);
     counts[c?.class ?? "unclassified"]++;
-    return { fact, class: c?.class ?? null, confidence: c?.confidence ?? null, rank };
+    const match = matches.get(fact.id.value) ?? { keyword: null, semantic: null, similarity: null };
+    return { fact, class: c?.class ?? null, confidence: c?.confidence ?? null, match, rank };
   });
   // Unevaluated candidates stay visible after the evaluated ones; irrelevant facts are only counted.
   const results = rows.filter(r => r.class !== "irrelevant")
     .sort((a, b) => order[a.class ?? "unclassified"] - order[b.class ?? "unclassified"] || a.rank - b.rank)
     .slice(0, request.limit).map(({ rank: _, ...r }) => r);
   if (!candidates.length) {
-    notes.push(scope ? "No fact in scope matches the question's words. Try other words with --keyword, or --deep to evaluate every fact in scope."
-      : "No facts are in scope. Check the filters, and run ompa db coverage to see which periods the archive holds.");
+    notes.push(!scope ? "No facts are in scope. Check the filters, and run ompa db coverage to see which periods the archive holds."
+      : retrieval.used === "keyword" ? "No fact in scope matches the question's words. Try other words with --keyword, or --deep to evaluate every fact in scope."
+      : "No fact in scope matches the question's words or is close enough in meaning. Try other words with --keyword, or --deep to evaluate every fact in scope.");
   }
   const result: AskResult = {
     question, engine, deep, scope, candidates: candidates.length, evaluated: classes.size, skipped, failed: failedIds.size,

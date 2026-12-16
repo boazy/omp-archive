@@ -2,6 +2,9 @@ import type { AskResult } from "./ask";
 import type { BenchmarkReport } from "./benchmark";
 import type { Settings } from "./config";
 import type { EntryId, SessionId } from "./domain";
+import type { InstallState } from "./embed-model";
+import type { RetrievalExplain } from "./semantic";
+import type { IndexStatus } from "./semantic-index";
 import type { ArchivedMessage, ContextView, Coverage, FactDetail, FactRecord, RelatedFacts, SearchHit, SessionListing, SessionView,
   Stats } from "./store";
 
@@ -15,8 +18,20 @@ export interface ConfigView {
   settings: Settings;
 }
 
+/** `ompa embedding status`: the model, the index and what to do next. */
+export interface EmbeddingStatusView {
+  enabled: boolean;
+  model: InstallState;
+  profile: string;
+  index: IndexStatus;
+  next: string[];
+}
+
 export interface QueryResults {
   config: ConfigView;
+  factSearch: { results: FactRecord[]; retrieval: RetrievalExplain };
+  sessionSearch: { results: SearchHit[]; retrieval: RetrievalExplain };
+  embeddingStatus: EmbeddingStatusView;
   stats: Stats;
   verify: Stats;
   sessions: SessionListing[];
@@ -36,6 +51,9 @@ export type QueryCommand = keyof QueryResults;
 const minWidth = 24;
 const renderers: { [C in QueryCommand]: (result: QueryResults[C], width: number) => string[] } = {
   config: renderConfig,
+  factSearch: (r, width) => [...renderFacts(r.results, width), "", "Retrieval", ...fields(retrievalRows(r.retrieval, "facts"), "  ")],
+  sessionSearch: (r, width) => [...renderHits(r.results, width), "", "Retrieval", ...fields(retrievalRows(r.retrieval, "sessions"), "  ")],
+  embeddingStatus: renderEmbeddingStatus,
   stats: renderStats,
   verify: (stats, width) => ["Integrity check passed.", "", ...renderStats(stats, width)],
   sessions: renderListing,
@@ -299,7 +317,7 @@ function renderAsk(r: QueryResults["ask"], width: number) {
       ["Whole scope", e.deep === false ? "no" : e.deep],
       ["Search words", e.terms.length ? e.terms.map(inline).join(", ") : "none"],
       ["Facts in scope", count(e.scopeFacts)],
-      ["Keyword matches", count(e.keywordMatches)],
+      ...retrievalRows({ ...e.retrieval, keywordMatches: e.keywordMatches }, "facts"),
       ["Candidates", count(e.candidates)],
       ["Evaluated", count(e.evaluated)],
       ["Skipped by rank", count(e.skipped)],
@@ -319,16 +337,80 @@ function renderAsk(r: QueryResults["ask"], width: number) {
   return lines;
 }
 
+function retrievalRows(r: RetrievalExplain, noun: "facts" | "sessions"): [string, string | null][] {
+  return [
+    ["Retrieval", r.requested === r.used ? r.used : `${r.used} (asked for ${r.requested})`],
+    ["Why", r.reason ? inline(r.reason) : null],
+    ["Keyword matches", r.keywordMatches === null ? null : count(r.keywordMatches)],
+    ["Semantic matches", r.semanticCandidates === null ? null
+      : `${count(r.semanticCandidates)}, ${count(r.semanticWeak ?? 0)} below similarity ${r.similarityFloor}`
+        + (r.semanticStale ? `, ${count(r.semanticStale)} changed since the last sync` : "")],
+    ["Semantic index", r.coverage === null ? null
+      : `${count(r.coverage.indexed)} of ${count(r.coverage.inScope)} ${noun} in scope, generation ${r.generation}, ${r.precision}`],
+    ["Fusion", r.fusion ? `reciprocal rank, k ${r.fusion.k}, weights ${r.fusion.keywordWeight} keyword, ${r.fusion.semanticWeight} semantic` : null],
+    ["Query vector", r.queryCache === null ? null : r.queryCache === "hit" ? "cached"
+      : `model load ${r.modelLoadMs ?? 0} ms, embedding ${r.queryEmbedMs ?? 0} ms${r.queryCache === "off" ? ", cache off" : ""}`],
+    ["Scoring", r.scoreMs === null ? null : `${r.scoreMs} ms`],
+  ];
+}
+
+// embedding
+
+function renderEmbeddingStatus(s: EmbeddingStatusView, width: number) {
+  const i = s.index;
+  const g = i.generation;
+  const pct = (a: number, b: number) => b ? ` (${(100 * a / b).toFixed(1)}%)` : "";
+  const lines = [
+    "Semantic retrieval",
+    ...fields([
+      ["Enabled", s.enabled ? "yes" : "no"],
+      ["Model", `${s.model.model}, ${s.model.weights} weights, ${s.model.installed ? `installed (${size(s.model.bytes)})` : "not installed"}`],
+      ["Problem", s.model.problem ? inline(s.model.problem) : null],
+      ["Profile", s.profile],
+    ], "  "),
+    "", "Index",
+    ...fields([
+      ["Location", inline(i.directory)],
+      ["Generation", g ? `${g.id}, ${g.precision} vectors, ${count(g.rows)} rows, built ${date(g.created)}` : "none"],
+      ["Matches", i.matches ? (i.matches.profile && i.matches.archive ? "this archive and model"
+        : !i.matches.archive ? "another archive: rebuild it" : "another model or setting: rebuild it") : null],
+      ["Configured precision", g && g.precision !== i.configuredPrecision ? `${i.configuredPrecision}; run ompa embedding rebuild to switch` : null],
+      ["Facts", i.coverage ? `${count(i.coverage.facts.indexed)} of ${count(i.coverage.facts.total)}${pct(i.coverage.facts.indexed, i.coverage.facts.total)}` : null],
+      ["Sessions", i.coverage ? `${count(i.coverage.sessions.indexed)} of ${count(i.coverage.sessions.total)}${pct(i.coverage.sessions.indexed, i.coverage.sessions.total)}` : null],
+      ["Pending", i.coverage ? count(i.pending) : null],
+      ["Failed", count(i.failures.count)],
+      ["Resumable", i.interrupted ? `${plural(i.interrupted, "vector")} from an interrupted sync` : null],
+      ["Last sync", i.lastSync ? date(i.lastSync) : null],
+      ["Disk", `${size(i.bytes.active)} active, ${size(i.bytes.other)} other files, ${size(i.bytes.catalog)} catalog`],
+    ], "  "),
+  ];
+  for (const f of i.failures.examples) lines.push(...wrap(`${f.kind} ${inline(f.entity)}: ${inline(f.error)}`, width, "  "));
+  if (s.next.length) lines.push("", ...s.next.flatMap(n => wrap(n, width)));
+  return lines;
+}
+
 // benchmark
 
 export function renderBenchmark(report: BenchmarkReport) {
   const pct = (value: number | null) => value === null ? "n/a" : `${Math.round(value * 100)}%`;
-  const lines = [`Benchmark ${inline(report.name)} · ${report.engine}${report.complete ? "" : " (partial)"}`];
+  const lines = [`Benchmark ${inline(report.name)} · ${report.engine} · ${report.retrieval} retrieval${report.complete ? "" : " (partial)"}`];
+  if (report.retrievalNote) lines.push(`Keyword retrieval only: ${inline(report.retrievalNote)}`);
+  if (report.semantic) {
+    const s = report.semantic;
+    lines.push(`Semantic index: ${s.precision} vectors, model loaded in ${s.modelLoadMs} ms`);
+    for (const i of s.indexes) {
+      lines.push(`  ${inline(i.scale ?? "Base")}: ${plural(i.documents, "document")}, ${count(i.rows)} rows, ${(i.bytes / 1024).toFixed(1)} KiB, `
+        + `${count(i.embedded)} texts embedded in ${i.buildMs} ms`);
+    }
+  }
   for (const s of report.summary) {
     lines.push("", `${inline(s.scale ?? "Base")} · ${s.pass}`, ...fields([
       ["Cases", `${s.cases} total, ${s.errors} failed, ${s.truncated} truncated`],
       ["Candidates", `${s.failedCandidates} failed, ${s.skippedCandidates} skipped`],
       [`Retrieval @${report.k}`, `recall ${pct(s.recallAtK)}, precision ${pct(s.precisionAtK)}, MRR ${s.mrr?.toFixed(3) ?? "n/a"}`],
+      ["Recall @50", pct(s.recallAt50)],
+      ["Semantic time", s.semanticMs === null ? null
+        : `query embedding ${s.queryEmbedMs === null ? "cached" : `${s.queryEmbedMs.toFixed(1)} ms`}, scoring ${s.semanticMs.toFixed(2)} ms, ${count(s.queryCacheHits)} cached queries`],
       ["Sources covered", pct(s.evidence)],
       ["Direct answers", `recall ${pct(s.directRecall)}, precision ${pct(s.directPrecision)}`],
       ["Unanswerable", `${pct(s.unanswerableCorrect)} (${plural(s.unanswerableCases, "scored case")})`],

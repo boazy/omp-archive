@@ -4,10 +4,14 @@ import { type Command, InvalidArgumentError, Option, type OptionValues } from "@
 import { ask } from "./ask";
 import { createInterface } from "node:readline/promises";
 import { type CacheStats, clearCache, SearchCache } from "./cache";
-import { contextIncludes, editSettings, engines, loadSettings, paths } from "./config";
+import { contextIncludes, editSettings, engines, loadSettings, paths, precisions, retrievals, type Settings, weightVariants } from "./config";
+import { configuredProfile, modelReady, openEmbedder, unavailableReason } from "./embed-client";
+import { installModel, installState, ModelName, models, profileHash, removeModel, verifyModel } from "./embed-model";
+import { searchFacts, searchSessions } from "./semantic";
+import { clearIndex, indexStatus, pruneIndex, syncIndex, verifyIndex } from "./semantic-index";
 import { BenchmarkArchive, checkReferences, loadBenchmark, runBenchmark } from "./benchmark";
 import { dateRange, parseDay } from "./dates";
-import { renderBenchmark, renderQuery, type QueryCommand, type QueryResults } from "./display";
+import { type EmbeddingStatusView, renderBenchmark, renderQuery, type QueryCommand, type QueryResults } from "./display";
 import { factKinds, factStatuses } from "./extract";
 import { concepts } from "./query";
 import { EntryId, type Message, SessionId } from "./domain";
@@ -134,6 +138,13 @@ const distance = (value: string) => {
   return Number(value);
 };
 
+const retrieval = () => new Option("-R, --retrieval <mode>", "auto, keyword, semantic (local model) or hybrid (both, fused); default: search.retrieval")
+  .choices(retrievals);
+const noVectorCache = () => new Option("--no-cache", "Neither read nor store cached query vectors");
+
+/** Search words as text for the semantic channel: alternatives keep their commas. */
+const queryText = (terms: string[]) => terms.join(" ").replace(/,/g, ", ").replace(/\s+/g, " ").trim();
+
 function money(value: string) {
   if (!/^\d+(\.\d+)?$/.test(value) || Number(value) > 1000) throw new InvalidArgumentError("Use a dollar amount from 0 to 1000, such as 0.5.");
   return Number(value);
@@ -156,7 +167,8 @@ outputOptions(dated(program.command("ask")
   .argument("<question>", "The question, in quotes", nonempty)
   .option("--keyword <words>", "Extra search words; commas separate alternatives. Repeat for more.", (value: string, previous: string[] = []) => [...previous, nonempty(value)])
   .addOption(new Option("-e, --engine <engine>", "auto, direct (no model), smol (grouped LLM) or judge (one judgment per fact)").choices(engines))
-  .option("-D, --deep", "Evaluate every fact in scope, not only keyword matches")
+  .addOption(retrieval())
+  .option("-D, --deep", "Evaluate every fact in scope, not only retrieved candidates")
   .option("-C, --context", "Add messages and facts around the strongest results")
   .option("--explain", "Report counts, engine, models, cache hits, tokens, cost and time")
   .option("--max-cost <usd>", "Allow up to this estimated cost for this run instead of search.maxCostUsd", money)
@@ -166,7 +178,7 @@ outputOptions(dated(program.command("ask")
   .option("--status <status>", "Match a status; repeat for several", repeat(factStatuses)))
   .addOption(limit()))
   .addHelpText("after", examples("ask \"Which desk lamp did I pick?\"", "ask \"Why did we drop the queue?\" -p \"$PWD\" -e judge --explain",
-    "ask \"What did I order?\" --since 4mo --until 2mo -k user_action -D"))
+    "ask \"What did I order?\" --since 4mo --until 2mo -k user_action -D", "ask \"Which seat did I settle on?\" -R hybrid -e direct --explain"))
   .action(async (question, options) => {
     const settings = await loadSettings();
     const { cache: cachePath } = paths();
@@ -177,9 +189,10 @@ outputOptions(dated(program.command("ask")
         const { limit: shown, ...scoped } = filters;
         const result = await ask(store, {
           question, keywords: options.keyword ?? [], filters: scoped, engine: options.engine ?? settings.search.engine,
+          retrieval: options.retrieval ?? settings.search.retrieval,
           deep: !!options.deep, context: !!options.context, limit: shown, maxCost: options.maxCost,
         }, settings, {
-          cache, confirm,
+          cache, confirm, semantic: { cache: options.cache && settings.search.cache.enabled },
           // The OMP SDK loads only when a model engine runs, so help and local search stay fast.
           llm: async () => (await import("./models")).openModel(settings.search.llm),
           judge: async () => (await import("./judge")).openJudge(settings.search.judge),
@@ -222,15 +235,23 @@ outputOptions(dated(session.command("list")
 
 outputOptions(dated(session.command("search")
   .summary("Search session titles, summaries and tags")
-  .description("Find archived sessions whose title, summary or tags match the words, best match first.")
+  .description("Find archived sessions whose title, summary or tags match the words, best match first. With semantic retrieval, sessions close in meaning match too, even without the words.")
   .argument("<words...>", words)
-  .addOption(any()).addOption(project()).addOption(tag()))
+  .addOption(any()).addOption(project()).addOption(tag()).addOption(retrieval()).addOption(noVectorCache())
+  .option("--explain", "Also report how the results were retrieved"))
   .addOption(limit()))
-  .addHelpText("after", examples("session search backup", "session search --any lamp light bulb", "session search -- --dry-run"))
-  .action((terms, options) => query("search", options, store => {
-    const { filters, list } = scope(options, terms);
-    return store.searchSessions(list, filters);
-  }));
+  .addHelpText("after", examples("session search backup", "session search --any lamp light bulb", "session search -- --dry-run",
+    "session search 'home office' -R semantic"))
+  .action(async (terms, options) => {
+    const settings = await loadSettings();
+    const { retrieval: mode, explain, cache, ...rest } = options;
+    await queryAsync(explain ? "sessionSearch" : "search", options, async store => {
+      const { filters, list } = scope(rest, terms);
+      const found = await searchSessions(store, settings, { list, text: queryText(terms), filters, retrieval: mode ?? settings.search.retrieval },
+        { cache: cache && settings.search.cache.enabled });
+      return (explain ? found : found.results) as QueryResults["sessionSearch"] & QueryResults["search"];
+    });
+  });
 
 for (const view of ["show", "tree"] as const) {
   const tree = view === "tree";
@@ -299,13 +320,21 @@ factFilters(fact.command("list")
 
 factFilters(fact.command("search")
   .summary("Search fact subjects, content and reasons")
-  .description("Find facts that match the words, best match first. Subjects weigh most, then content, then reasons. Confirmed decisions and choices rank above alternatives, which stay in the list unless you filter them out.")
-  .argument("<words...>", words).addOption(any()))
-  .addHelpText("after", examples("fact search lamp,light bulb", "fact search --any chair seat stool", "fact search backup --status confirmed"))
-  .action((terms, options) => query("facts", options, store => {
-    const { filters, list } = factScope(store, options, terms);
-    return store.facts(list, filters);
-  }));
+  .description("Find facts that match the words, best match first. Subjects weigh most, then content, then reasons. Confirmed decisions and choices rank above alternatives, which stay in the list unless you filter them out. With semantic retrieval, facts close in meaning match too, even without the words; filters still apply first.")
+  .argument("<words...>", words).addOption(any()).addOption(retrieval()).addOption(noVectorCache())
+  .option("--explain", "Also report how the results were retrieved"))
+  .addHelpText("after", examples("fact search lamp,light bulb", "fact search --any chair seat stool", "fact search backup --status confirmed",
+    "fact search 'comfortable seating' -R hybrid --explain"))
+  .action(async (terms, options) => {
+    const settings = await loadSettings();
+    const { retrieval: mode, explain, cache, ...rest } = options;
+    await queryAsync(explain ? "factSearch" : "facts", options, async store => {
+      const { filters, list } = factScope(store, rest, terms);
+      const found = await searchFacts(store, settings, { list, text: queryText(terms), filters, retrieval: mode ?? settings.search.retrieval },
+        { cache: cache && settings.search.cache.enabled });
+      return (explain ? found : found.results) as QueryResults["factSearch"] & QueryResults["facts"];
+    });
+  });
 
 outputOptions(fact.command("show")
   .summary("Show one fact with its sources")
@@ -417,6 +446,201 @@ for (const view of ["stats", "verify"] as const) {
     .action(options => query(view, options, store => store[view](), view === "verify"));
 }
 
+const embedding = group(program, "embedding", "Manage local semantic retrieval",
+  "Semantic retrieval finds facts and sessions by meaning, with a model that runs on this computer. It is off until you install a model and set enabled = true under [embedding]. The index is derived from the archive, lives in the cache directory and can be deleted and rebuilt at any time. No command downloads anything except 'embedding model install'.",
+  "embedding model install", "embedding sync --dry-run", "embedding status");
+
+/** The model the settings select, or the one named on the command line. */
+function chosenModel(settings: Settings, name?: string, quantization?: (typeof weightVariants)[number]) {
+  return { name: name ? ModelName.parse(name) : settings.embedding.model.name, quantization: quantization ?? settings.embedding.model.quantization };
+}
+
+function openArchive() {
+  const { database } = paths();
+  if (!existsSync(database)) {
+    throw new Error(`No archive found at ${database}.\nRun '${NAME} source scan' to preview sessions, then '${NAME} source import --no-extract' to save them locally.`);
+  }
+  return new Store(database, true);
+}
+
+const progressLine = (text: boolean) => text && process.stderr.isTTY ? (line: string) => process.stderr.write(`\r\x1b[2K${line}`) : undefined;
+const endProgress = (text: boolean) => { if (text && process.stderr.isTTY) process.stderr.write("\r\x1b[2K"); };
+
+outputOptions(embedding.command("status")
+  .summary("Show the model, index coverage and next steps")
+  .description("Show whether semantic retrieval is enabled and installed, which index generation is active, how much of the archive it covers, failures, disk use and what to run next. Reads only."))
+  .addHelpText("after", examples("embedding status", "embedding status -j"))
+  .action(async options => {
+    const settings = await loadSettings();
+    const { name, quantization } = settings.embedding.model;
+    const store = existsSync(paths().database) ? new Store(paths().database, true) : undefined;
+    try {
+      const index = indexStatus(store, settings);
+      const model = installState(name, quantization);
+      const ready = modelReady(settings);
+      const next: string[] = [];
+      if (!ready) next.push(`Run '${NAME} embedding model install' to download ${name} (${quantization}) once.`);
+      if (!settings.embedding.enabled) next.push("Set enabled = true under [embedding] in config.toml to use semantic retrieval.");
+      if (settings.embedding.enabled && ready && !store) next.push(`Import sessions first with '${NAME} source import'.`);
+      else if (settings.embedding.enabled && ready && (!index.generation || index.pending || index.matches?.profile === false || index.matches?.archive === false)) {
+        next.push(index.matches && (!index.matches.profile || !index.matches.archive) ? `Run '${NAME} embedding rebuild'.` : `Run '${NAME} embedding sync' to index pending documents.`);
+      }
+      if (index.failures.count) next.push(`Some documents could not be embedded; keyword search still finds them. '${NAME} embedding sync' retries them.`);
+      const view: EmbeddingStatusView = { enabled: settings.embedding.enabled, model, profile: profileHash(configuredProfile(settings)), index, next };
+      print("embeddingStatus", view, options);
+    } finally { store?.close(); }
+  });
+
+for (const rebuild of [false, true]) {
+  const name = rebuild ? "rebuild" : "sync";
+  let cmd = embedding.command(name)
+    .summary(rebuild ? "Build a fresh index generation" : "Embed new and changed facts and sessions")
+    .description(rebuild
+      ? "Build a new generation from the archive, at --precision or the configured precision. Vectors are reused when the precision stays the same or goes down; going up needs the model again. The current generation stays searchable until the new one is published."
+      : "Bring the index up to date: embed only new or changed text locally, reuse everything else, drop what the archive no longer holds and publish a new generation atomically. An interrupted run resumes where it stopped. Keeps the precision of the current generation.")
+    .addOption(preview()).addOption(quiet());
+  if (rebuild) cmd = cmd.addOption(new Option("--precision <precision>", "Stored vector precision: int8, fp16 or fp32").choices(precisions));
+  outputOptions(cmd)
+    .addHelpText("after", examples(`embedding ${name} -n`, rebuild ? "embedding rebuild --precision fp16" : "embedding sync"))
+    .action(async (options: { dryRun?: boolean; quiet?: boolean; precision?: (typeof precisions)[number]; json?: boolean; text?: boolean }) => {
+      const settings = await loadSettings();
+      if (!options.dryRun) {
+        const reason = unavailableReason(settings);
+        if (reason) throw new Error(reason);
+      }
+      const store = openArchive();
+      const text = isText(options);
+      try {
+        const result = await syncIndex(store, settings, {
+          dryRun: options.dryRun, rebuild: rebuild ? { precision: options.precision ?? settings.embedding.index.precision } : undefined,
+          progress: options.quiet ? undefined : progressLine(text), open: () => openEmbedder(settings),
+        });
+        endProgress(text);
+        // Left-out documents fail the command in every output mode, so scripts notice.
+        if (result.failed) process.exitCode = 1;
+        if (!text) return console.log(JSON.stringify(result, null, 2));
+        if (options.quiet) return;
+        const docs = `${result.documents.facts} facts and ${result.documents.sessions} sessions`;
+        if (result.dryRun) {
+          console.log(result.upToDate ? `The semantic index is up to date with ${docs}. Nothing was written.`
+            : `Nothing was written. A ${name} would embed ${result.embed} texts locally, reuse ${result.reused}, and drop ${result.removed} changed or removed documents, for ${docs} at ${result.precision}.`);
+          return;
+        }
+        if (!result.archive) return console.log("The archive is empty; there is nothing to index.");
+        console.log(result.upToDate ? `The semantic index is up to date with ${docs}.`
+          : `Published generation ${result.generation}: ${docs}, ${result.embedded} texts embedded, ${result.reused} reused, ${(result.bytes / 1048576).toFixed(1)} MiB at ${result.precision}${result.modelLoadMs === null ? "" : `, model loaded in ${result.modelLoadMs} ms`}, ${(result.elapsedMs / 1000).toFixed(1)} s.`);
+        if (result.failed) {
+          console.log(`${result.failed} texts could not be embedded and were left out; keyword search still finds them. Run '${NAME} embedding status' for details.`);
+        }
+      } finally {
+        store.close();
+      }
+    });
+}
+
+embedding.command("verify")
+  .summary("Check the index and the installed model")
+  .description("Check the catalog, the active generation's checksum and its agreement with the catalog, and every byte of the installed model against its pinned digest. A failed check returns a nonzero exit code; 'embedding rebuild' or 'embedding model install' repairs it.")
+  .addHelpText("after", examples("embedding verify"))
+  .action(async () => {
+    const settings = await loadSettings();
+    const { name, quantization } = settings.embedding.model;
+    const index = verifyIndex();
+    const model = installState(name, quantization).installed ? await verifyModel(name, quantization) : [];
+    const problems = [...index.problems, ...model.map(p => `Model: ${p}`)];
+    if (problems.length) throw new Error(problems.join("\n"));
+    console.log([index.checked ? "The semantic index is intact." : "There is no semantic index.",
+      installState(name, quantization).installed ? `The ${name} model (${quantization}) matches its pinned digests.` : `The ${name} model (${quantization}) is not installed.`].join("\n"));
+  });
+
+embedding.command("prune")
+  .summary("Remove unused index files and old cached queries")
+  .description("Delete index generations no search is using, leftovers from interrupted runs, data for other models and cached query vectors unused for search.cache.maxAgeDays. The active generation, models and the archive stay.")
+  .addHelpText("after", examples("embedding prune"))
+  .action(async () => {
+    const settings = await loadSettings();
+    const r = pruneIndex(settings, settings.search.cache.maxAgeDays);
+    console.log(`Removed ${r.generations} old generations, ${r.files} leftover files, ${r.pending + r.failures} records for other models and ${r.queries} cached queries.`);
+  });
+
+embedding.command("clear")
+  .summary("Delete the semantic index")
+  .description("Delete the index directory. Models, settings and the archive stay; 'embedding sync' rebuilds the index.")
+  .addHelpText("after", examples("embedding clear"))
+  .action(() => console.log(clearIndex() ? "Semantic index deleted." : "There is no semantic index."));
+
+const embeddingModel = group(embedding, "model", "List, install and remove local embedding models",
+  "Models are pinned to one upstream revision and every file to its SHA-256 digest. Installing downloads only those files and verifies them before use; it does not change config.toml.",
+  "embedding model list", "embedding model install");
+
+const variant = () => new Option("-w, --weights <precision>", "Model weight precision: int8 (default) or fp32").choices(weightVariants);
+
+outputOptions(embeddingModel.command("list")
+  .summary("List supported models and what is installed")
+  .description("List every supported model and weight precision, its download size and whether it is installed."))
+  .addHelpText("after", examples("embedding model list"))
+  .action(async options => {
+    const settings = await loadSettings();
+    const rows = Object.values(models).flatMap(spec => weightVariants.map(w => {
+      const state = installState(spec.name, w);
+      const bytes = [...spec.common, spec.weights[w]].reduce((n, a) => n + a.size, 0);
+      const selected = settings.embedding.model.name === spec.name && settings.embedding.model.quantization === w;
+      return { model: spec.name, weights: w, bytes, installed: state.installed, selected, description: spec.description };
+    }));
+    if (!isText(options)) return console.log(JSON.stringify(rows, null, 2));
+    for (const r of rows) {
+      console.log(`${r.selected ? "*" : " "} ${r.model} ${r.weights.padEnd(4)}  ${(r.bytes / 1048576).toFixed(0).padStart(4)} MiB  ${r.installed ? "installed" : "not installed"}  ${r.description}`);
+    }
+    console.log("\n* selected in config.toml");
+  });
+
+outputOptions(embeddingModel.command("info")
+  .summary("Show a model's source, files and digests")
+  .description("Show the pinned repository and revision, license, dimensions, prefixes, languages, every file with its size and SHA-256 digest, and the install state.")
+  .argument("[model]", "Model name; default: the configured one")
+  .addOption(variant()))
+  .addHelpText("after", examples("embedding model info", "embedding model info multilingual-e5-small -w fp32"))
+  .action(async (name, options) => {
+    const settings = await loadSettings();
+    const chosen = chosenModel(settings, name, options.weights);
+    const spec = models[chosen.name];
+    const info = { ...spec, weights: undefined, files: [...spec.common, spec.weights[chosen.quantization]], quantization: chosen.quantization,
+      profile: profileHash(configuredProfile({ ...settings, embedding: { ...settings.embedding, model: { ...settings.embedding.model, ...chosen } } })),
+      install: installState(chosen.name, chosen.quantization) };
+    if (!isText(options)) return console.log(JSON.stringify(info, null, 2));
+    console.log([`${spec.name} (${chosen.quantization} weights)`, spec.description, `Source: ${spec.repository} at ${spec.revision}`, `License: ${spec.license}`,
+      `Dimensions: ${spec.dimensions}, up to ${spec.maxTokens} tokens per chunk; longer text is split into overlapping chunks`,
+      `Prefixes: "${spec.prefixes.query}" for questions, "${spec.prefixes.passage}" for documents`, `Languages: ${spec.languages}`,
+      `Installed: ${info.install.installed ? `yes, ${info.install.directory}` : "no"}`, "Files:",
+      ...info.files.map(f => `  ${f.file}  ${f.size} bytes  sha256 ${f.sha256}`)].join("\n"));
+  });
+
+embeddingModel.command("install")
+  .summary("Download and verify a model")
+  .description("Download the pinned files of a model into the cache directory, verify their sizes and SHA-256 digests, and publish each one only after it passes. Files already present and intact are kept. Nothing else ever downloads a model.")
+  .argument("[model]", "Model name; default: the configured one")
+  .addOption(variant())
+  .addHelpText("after", examples("embedding model install", "embedding model install multilingual-e5-small -w fp32"))
+  .action(async (name, options) => {
+    const settings = await loadSettings();
+    const chosen = chosenModel(settings, name, options.weights);
+    const state = await installModel(chosen.name, chosen.quantization, progressLine(true));
+    endProgress(true);
+    console.log(`Installed ${chosen.name} (${chosen.quantization}) in ${state.directory}, ${(state.bytes / 1048576).toFixed(0)} MiB.`);
+    if (!settings.embedding.enabled) console.log(`Set enabled = true under [embedding] in config.toml, then run '${NAME} embedding sync'.`);
+  });
+
+embeddingModel.command("remove")
+  .summary("Delete a downloaded model")
+  .description("Delete the files of one weight precision, and the shared tokenizer files when no other precision needs them. Semantic retrieval with that model stops working until it is installed again; the index stays.")
+  .argument("[model]", "Model name; default: the configured one")
+  .addOption(variant())
+  .addHelpText("after", examples("embedding model remove", "embedding model remove multilingual-e5-small -w fp32"))
+  .action(async (name, options) => {
+    const chosen = chosenModel(await loadSettings(), name, options.weights);
+    console.log(removeModel(chosen.name, chosen.quantization) ? `Removed ${chosen.name} (${chosen.quantization}).` : `${chosen.name} (${chosen.quantization}) is not installed.`);
+  });
+
 const cache = group(program, "cache", "Inspect and clear the search cache",
   "The search cache keeps model classifications so repeated questions cost less. It holds hashes, fact IDs and classes, never question or fact text, and can be deleted at any time.",
   "cache stats", "cache prune --older-than 30", "cache clear");
@@ -478,17 +702,20 @@ benchmark.command("validate")
 
 outputOptions(benchmark.command("run")
   .summary("Run a benchmark and report retrieval metrics")
-  .description("Rank locally by default. Choose a model engine explicitly with -e to measure direct-answer precision and recall as well as retrieval at the file's result limit. One budget covers all cases, scales and cache passes. The file can lower your spending and concurrency limits, never raise them. Model runs use an in-memory cache for cold and warm passes unless disabled. Truncated cases are marked partial. Failed evaluations do not score and cause a nonzero exit.")
+  .description("Rank locally by default, which measures retrieval alone: automatic whole-scope evaluation is off, so misses count. Choose a model engine explicitly with -e to measure direct-answer precision and recall as well as retrieval at the file's result limit. Semantic and hybrid retrieval embed the benchmark archive in memory with the installed local model; nothing is written. One budget covers all cases, scales and cache passes. The file can lower your spending and concurrency limits, never raise them. Runs with a model engine or semantic retrieval use in-memory caches for cold and warm passes unless disabled. Truncated cases are marked partial. Failed evaluations do not score and cause a nonzero exit.")
   .argument("<file>", "Benchmark TOML file", nonempty)
   .addOption(new Option("-e, --engine <engine>", "Engine for every case").choices(engines))
+  .addOption(new Option("-R, --retrieval <mode>", "Retrieval for every case; default: the file's, else keyword").choices(retrievals))
+  .addOption(new Option("--precision <precision>", "Stored vector precision of the in-memory index").choices(precisions))
   .option("--no-cache", "Run each case once without a cache"))
-  .addHelpText("after", examples("benchmark run benchmarks/public.toml", "benchmark run my-cases.toml -e judge --no-cache"))
+  .addHelpText("after", examples("benchmark run benchmarks/public.toml", "benchmark run my-cases.toml -e judge --no-cache",
+    "benchmark run benchmarks/semantic.toml -R hybrid -e direct"))
   .action(async (file, options) => {
     const bench = await loadBenchmark(file);
     const settings = await loadSettings();
     const text = isText(options);
     const report = await runBenchmark(bench, file, {
-      engine: options.engine, cache: options.cache, settings,
+      engine: options.engine, cache: options.cache, settings, retrieval: options.retrieval, precision: options.precision,
       progress: text && process.stderr.isTTY ? line => process.stderr.write(`\r\x1b[2K${line}`) : undefined,
       deps: {
         confirm,

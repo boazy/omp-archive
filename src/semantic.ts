@@ -3,7 +3,8 @@ import type { Precision, Retrieval, Settings } from "./config";
 import { EmbeddingUnavailable, type Embedder, openEmbedder, unavailableReason } from "./embed-client";
 import { models, PROJECTION_VERSION } from "./embed-model";
 import { currentDocuments, IndexUnavailable, type Kind, openReader, type SemanticReader, textHash } from "./semantic-index";
-import type { FactFilters, Filters, Store } from "./store";
+import type { Concept } from "./query";
+import type { FactFilters, FactRecord, Filters, SearchHit, Store } from "./store";
 import { encodeGeneration, RowBuilder, topK, VectorFile } from "./vectors";
 
 /**
@@ -272,6 +273,72 @@ export function describeSemantic(explain: RetrievalExplain, semantic: SemanticSe
     const { rrfConstant: k, keywordWeight, semanticWeight } = settings.search.hybrid;
     explain.fusion = { k, keywordWeight, semanticWeight };
   }
+}
+
+export interface SearchRequest<F> {
+  /** Parsed search words for the keyword channel. */
+  list: Concept[];
+  /** The same words as text for the semantic channel. */
+  text: string;
+  filters: F;
+  retrieval: Retrieval;
+}
+
+/**
+ * One retrieval over keyword and semantic channels, each over the whole filtered scope, fused when
+ * both run. `keywordFn` and `semanticFn` return ranked keys; `load` turns keys into results.
+ */
+async function search<K, R>(store: Store, settings: Settings, request: SearchRequest<{ limit: number }>, options: SemanticOptions,
+  keywordFn: (limit: number) => { keys: K[]; rows: Map<K, R> }, semanticFn: (s: SemanticSearch, v: Float32Array, limit: number) => SemanticRun<K>,
+  load: (keys: K[]) => R[], keyOf: (r: R) => K): Promise<{ results: R[]; retrieval: RetrievalExplain }> {
+  const { limit } = request.filters;
+  const pool = request.retrieval === "keyword" ? limit : Math.max(limit, settings.search.semantic.candidateLimit);
+  const keyword = keywordFn(pool);
+  const keywordOnly = (reason?: string) => {
+    const retrieval = blankExplain(request.retrieval, "keyword", reason);
+    retrieval.keywordMatches = keyword.keys.length;
+    return { results: keyword.keys.slice(0, limit).map(k => keyword.rows.get(k)!), retrieval };
+  };
+  const opened = openRetrieval(request.retrieval, store, settings, options);
+  if (!opened.semantic) return keywordOnly(opened.reason);
+  try {
+    const semantic = opened.semantic;
+    const run = semanticFn(semantic, await semantic.query(request.text), pool);
+    if (request.retrieval === "auto" && !run.indexed) return keywordOnly("Nothing in scope is in the semantic index yet. Run 'ompa embedding sync'.");
+    const retrieval = blankExplain(request.retrieval, opened.used);
+    retrieval.keywordMatches = opened.used === "hybrid" ? keyword.keys.length : null;
+    describeSemantic(retrieval, semantic, run, settings);
+    const { keywordWeight, semanticWeight, rrfConstant } = settings.search.hybrid;
+    const order = (opened.used === "semantic" ? run.hits.map(h => h.key)
+      : fuse([{ keys: keyword.keys, weight: keywordWeight }, { keys: run.hits.map(h => h.key), weight: semanticWeight }], rrfConstant, limit).map(f => f.key))
+      .slice(0, limit);
+    const loaded = new Map(load(order.filter(k => !keyword.rows.has(k))).map(r => [keyOf(r), r]));
+    return { results: order.flatMap(k => keyword.rows.get(k) ?? loaded.get(k) ?? []), retrieval };
+  } finally {
+    await opened.semantic.close();
+  }
+}
+
+/** `fact search` with any retrieval. Without semantic retrieval the result equals keyword search. */
+export function searchFacts(store: Store, settings: Settings, request: SearchRequest<FactFilters>, options: SemanticOptions) {
+  const { limit: _, ...scope } = request.filters;
+  return search<number, FactRecord>(store, settings, request, options,
+    pool => {
+      const facts = request.list.length ? store.facts(request.list, { ...request.filters, limit: pool }) : [];
+      return { keys: facts.map(f => f.id.value), rows: new Map(facts.map(f => [f.id.value, f])) };
+    },
+    (s, v, pool) => s.facts(v, scope, pool), keys => store.factsByKey(keys), f => f.id.value);
+}
+
+/** `session search` with any retrieval. */
+export function searchSessions(store: Store, settings: Settings, request: SearchRequest<Filters>, options: SemanticOptions) {
+  const { limit: _, ...scope } = request.filters;
+  return search<string, SearchHit>(store, settings, request, options,
+    pool => {
+      const hits = store.searchSessions(request.list, { ...request.filters, limit: pool });
+      return { keys: hits.map(h => h.id as string), rows: new Map(hits.map(h => [h.id as string, h])) };
+    },
+    (s, v, pool) => s.sessions(v, scope, pool), keys => store.sessionHits(keys), h => h.id as string);
 }
 
 /**

@@ -3,7 +3,10 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
 import { ask, type AskDeps, type AskResult, RunBudget } from "./ask";
 import { SearchCache } from "./cache";
-import { type Engine, engines, Settings } from "./config";
+import { type Engine, engines, type Precision, type Retrieval, retrievals, Settings } from "./config";
+import { EmbeddingUnavailable, type Embedder, openEmbedder } from "./embed-client";
+import { memoryReader, type Used } from "./semantic";
+import type { SemanticReader } from "./semantic-index";
 import { type DateRange, dateRange, parseDay } from "./dates";
 import { EntryId, ModelId, SessionId, type Message } from "./domain";
 import { errorMessage } from "./errors";
@@ -115,6 +118,8 @@ export const BenchmarkFile = z.strictObject({
   archive: z.string().min(1).optional(),
   /** A model engine runs only when the command names it too, so a file never starts paid requests by itself. */
   engine: z.enum(engines).default("direct"),
+  /** How candidates are found. Semantic and hybrid retrieval embed the archive in memory with the local model. */
+  retrieval: z.enum(retrievals).default("keyword"),
   /** Results counted for recall@K and precision@K. */
   limit: z.int().min(1).max(100).default(10),
   /** Settings for this run only, in the same form as config.toml's [search] section; see BenchSearch. */
@@ -323,6 +328,8 @@ export interface CaseReport {
   recallAtK: number | null;
   precisionAtK: number | null;
   reciprocalRank: number | null;
+  /** Recall within the first 50 results, the depth a downstream evaluation might see. */
+  recallAt50: number | null;
   /** Every labeled source message backs a relevant fact in the first K results. */
   evidence: boolean | null;
   /**
@@ -344,6 +351,13 @@ export interface CaseReport {
   /** Candidates whose evaluation failed or stopped at the cost limit. Any makes this case an error. */
   failed: number;
   latencyMs: number;
+  /** The retrieval that ran: keyword, semantic or hybrid. */
+  retrieval: Used;
+  /** Time to embed the question, null when its vector came from the cache or nothing was embedded. */
+  queryEmbedMs: number | null;
+  /** Time to score the semantic index, null without semantic retrieval. */
+  semanticMs: number | null;
+  queryCacheHit: boolean;
   requests: number;
   tokens: { input: number; output: number };
   cost: Cost;
@@ -363,6 +377,7 @@ export interface BenchmarkSummary {
   skippedCandidates: number;
   failedCandidates: number;
   recallAtK: number | null;
+  recallAt50: number | null;
   precisionAtK: number | null;
   mrr: number | null;
   evidence: number | null;
@@ -374,6 +389,10 @@ export interface BenchmarkSummary {
   directRecall: number | null;
   /** Mean over cases without an error. */
   latencyMs: number | null;
+  /** Means over cases that embedded their question or scored the semantic index. */
+  queryEmbedMs: number | null;
+  semanticMs: number | null;
+  queryCacheHits: number;
   /** Requests, tokens and costs include cases that failed: their spending was real. */
   requests: number;
   tokens: { input: number; output: number };
@@ -389,9 +408,21 @@ export interface BenchmarkSummary {
   cacheHits: number;
 }
 
+export interface SemanticReport {
+  profile: string;
+  precision: Precision;
+  modelLoadMs: number;
+  /** One in-memory index per scale. */
+  indexes: { scale: string | null; documents: number; rows: number; bytes: number; embedded: number; buildMs: number }[];
+}
+
 export interface BenchmarkReport {
   name: string;
   engine: Engine;
+  retrieval: Retrieval;
+  /** Why semantic retrieval did not run when it was asked for automatically. */
+  retrievalNote?: string;
+  semantic: SemanticReport | null;
   /** Results counted for recall and precision. */
   k: number;
   /** True when every case ran without an error and without truncation. */
@@ -404,7 +435,7 @@ const mean = (values: number[]) => values.length ? values.reduce((a, b) => a + b
 const sum = (values: number[]) => values.reduce((a, b) => a + b, 0);
 
 const unscored = {
-  recallAtK: null, precisionAtK: null, reciprocalRank: null, evidence: null, falsePositives: null,
+  recallAtK: null, recallAt50: null, precisionAtK: null, reciprocalRank: null, evidence: null, falsePositives: null,
   unanswerableCorrect: null, directPrecision: null, directRecall: null,
 } as const;
 
@@ -420,6 +451,7 @@ function score(c: Case, labels: Labels, result: AskResult, k: number) {
   const covered = new Set(hits.flatMap(r => r.fact.sources.map(entry => messageKey(entry, r.fact.session))));
   return {
     recallAtK: labels.relevant.size ? hits.length / labels.relevant.size : null,
+    recallAt50: labels.relevant.size ? result.results.slice(0, 50).filter(r => labels.relevant.has(id(r))).length / labels.relevant.size : null,
     precisionAtK: shown.length && labels.relevant.size ? hits.length / shown.length : null,
     reciprocalRank: c.answerable ? firstRelevant < 0 ? 0 : 1 / (firstRelevant + 1) : null,
     evidence: labels.sources.length ? labels.sources.every(ref => covered.has(ref)) : null,
@@ -438,6 +470,8 @@ function runSettings(user: Settings, bench: BenchmarkFile, engine: Engine): Sett
   const own = user.search;
   try {
     return Settings.parse({ ...user, search: { ...own, ...ranking, engine,
+      // Local ranking measures retrieval alone: listing the whole scope would hide what retrieval missed.
+      ...engine === "direct" ? { autoDeepLimit: 0 } : {},
       maxCostUsd: Math.min(own.maxCostUsd, maxCostUsd ?? Infinity),
       maxUnpricedCandidates: Math.min(own.maxUnpricedCandidates, maxUnpricedCandidates ?? Infinity),
       judge: { ...own.judge, concurrency: Math.min(own.judge.concurrency, judge?.concurrency ?? Infinity) },
@@ -454,8 +488,14 @@ export interface RunOptions {
   cache: boolean;
   /** The user's settings: models, limits, concurrency and caching. Defaults to the built-in defaults. */
   settings?: Settings;
-  deps: Omit<AskDeps, "cache" | "runBudget">;
+  deps: Omit<AskDeps, "cache" | "runBudget" | "semantic">;
   progress?: (line: string) => void;
+  /** Overrides the file's retrieval. */
+  retrieval?: Retrieval;
+  /** Stored vector precision for the in-memory index; defaults to embedding.index.precision. */
+  precision?: Precision;
+  /** Starts the local embedder; injected for tests. */
+  openEmbedder?: () => Promise<Embedder>;
 }
 
 /**
@@ -470,57 +510,94 @@ export async function runBenchmark(bench: BenchmarkFile, file: string, options: 
   }
   const engine = options.engine ?? "direct";
   const settings = runSettings(options.settings ?? Settings.parse({}), bench, engine);
-  const cached = options.cache && settings.search.cache.enabled && engine !== "direct";
+  let retrieval = options.retrieval ?? bench.retrieval;
+  let retrievalNote: string | undefined;
+  // Benchmarks embed their own archive in memory, so they need the model but not an enabled index.
+  const embedSettings = { ...settings, embedding: { ...settings.embedding, enabled: true } };
+  const precision = options.precision ?? settings.embedding.index.precision;
+  let embedder: Embedder | undefined;
+  let semantic: SemanticReport | null = null;
+  if (retrieval !== "keyword") {
+    try {
+      embedder = await (options.openEmbedder ?? (() => openEmbedder(embedSettings)))();
+      semantic = { profile: embedder.profileHash, precision, modelLoadMs: Math.round(embedder.loadMs), indexes: [] };
+    } catch (error) {
+      if (retrieval !== "auto" || !(error instanceof EmbeddingUnavailable)) throw error;
+      retrievalNote = error.message;
+      retrieval = "keyword";
+    }
+  }
+  const vectors = new Map<string, Float32Array>();
+  const cached = options.cache && settings.search.cache.enabled && (engine !== "direct" || !!embedder);
   const passes: readonly Pass[] = cached ? ["cold", "warm"] : ["uncached"];
   const runBudget = new RunBudget(settings.search);
   const scales = bench.scales.length ? bench.scales : [undefined];
   const cases: CaseReport[] = [];
-  for (const scale of scales) {
-    const archive = await BenchmarkArchive.open(bench, file, scale);
-    try {
-      const { problems, labels } = resolveCases(bench, archive.store);
-      if (problems.length) throw new Error(`Unresolved references:\n${problems.join("\n")}`);
-      for (const c of bench.cases) {
-        const label = labels.get(c.id)!;
-        const cache = cached ? new SearchCache(":memory:") : undefined;
-        try {
-          for (const pass of passes) {
-            options.progress?.(`${scale ? `[${scale.name}] ` : ""}${c.id} (${pass})`);
-            cases.push(await runCase(archive.store, c, label, { scale: scale?.name ?? null, pass, engine, settings, k: bench.limit },
-              { ...options.deps, cache, runBudget }));
-          }
-        } finally {
-          cache?.close();
+  try {
+    for (const scale of scales) {
+      const archive = await BenchmarkArchive.open(bench, file, scale);
+      let reader: SemanticReader | undefined;
+      try {
+        const { problems, labels } = resolveCases(bench, archive.store);
+        if (problems.length) throw new Error(`Unresolved references:\n${problems.join("\n")}`);
+        if (embedder) {
+          options.progress?.(`${scale ? `[${scale.name}] ` : ""}embedding the archive`);
+          const started = performance.now();
+          const before = vectors.size;
+          reader = await memoryReader(archive.store, embedSettings, embedder, precision, vectors);
+          semantic!.indexes.push({ scale: scale?.name ?? null, documents: reader.file.docs.factKeys.length, rows: reader.file.header.rows,
+            bytes: reader.file.header.sections.vectors[1] + reader.file.header.sections.norms[1], embedded: vectors.size - before,
+            buildMs: Math.round(performance.now() - started) });
         }
+        for (const c of bench.cases) {
+          const label = labels.get(c.id)!;
+          const cache = cached && engine !== "direct" ? new SearchCache(":memory:") : undefined;
+          // Each case starts with an empty query cache, so its cold pass really embeds the question.
+          const queries = new Map<string, Float32Array>();
+          const caseReader = reader && { ...reader, cachedQuery: (key: string) => queries.get(key), cacheQuery: (key: string, v: Float32Array) => { queries.set(key, v); } };
+          try {
+            for (const pass of passes) {
+              options.progress?.(`${scale ? `[${scale.name}] ` : ""}${c.id} (${pass})`);
+              cases.push(await runCase(archive.store, c, label, { scale: scale?.name ?? null, pass, engine, retrieval, settings: embedSettings, k: bench.limit },
+                { ...options.deps, cache, runBudget, semantic: { cache: pass !== "uncached", reader: caseReader, embedder } }));
+            }
+          } finally {
+            cache?.close();
+          }
+        }
+      } finally {
+        reader?.close();
+        archive.close();
       }
-    } finally {
-      archive.close();
     }
+  } finally {
+    await embedder?.close();
   }
   const summary = [...Map.groupBy(cases, c => `${c.scale}\0${c.pass}`).values()].map(summarize);
-  return { name: bench.name, engine, k: bench.limit, complete: cases.every(c => !c.error && c.complete), cases, summary };
+  return { name: bench.name, engine, retrieval, retrievalNote, semantic, k: bench.limit, complete: cases.every(c => !c.error && c.complete), cases, summary };
 }
 
 async function runCase(store: Store, c: Case, labels: Labels,
-  run: { scale: string | null; pass: Pass; engine: Engine; settings: Settings; k: number }, deps: AskDeps): Promise<CaseReport> {
+  run: { scale: string | null; pass: Pass; engine: Engine; retrieval: Retrieval; settings: Settings; k: number }, deps: AskDeps): Promise<CaseReport> {
   const base = { id: c.id, scale: run.scale, pass: run.pass, answerable: c.answerable };
   let result: AskResult;
   try {
     result = await ask(store, {
-      question: c.question, keywords: c.keywords, engine: run.engine, deep: c.deep, context: false,
+      question: c.question, keywords: c.keywords, engine: run.engine, retrieval: run.retrieval, deep: c.deep, context: false,
       // Every result, so classes are measured beyond the first K.
       limit: Number.MAX_SAFE_INTEGER, filters: labels.filters,
     }, run.settings, deps);
   } catch (error) {
     return { ...base, engine: run.engine, ...unscored, complete: false, candidates: 0, skipped: 0, failed: 0,
-      latencyMs: 0, requests: 0, tokens: { input: 0, output: 0 }, cost: { reportedUsd: null, estimatedUsd: null, unreportedRequests: 0 }, cacheHits: 0,
-      error: errorMessage(error).split("\n")[0] };
+      latencyMs: 0, retrieval: "keyword", queryEmbedMs: null, semanticMs: null, queryCacheHit: false, requests: 0, tokens: { input: 0, output: 0 },
+      cost: { reportedUsd: null, estimatedUsd: null, unreportedRequests: 0 }, cacheHits: 0, error: errorMessage(error).split("\n")[0] };
   }
   const e = result.explain;
   const attempted = result.evaluated + result.failed;
   return {
     ...base, engine: result.engine, ...(result.failed ? unscored : score(c, labels, result, run.k)), complete: result.complete,
-    candidates: result.candidates, skipped: result.skipped, failed: result.failed, latencyMs: e.elapsedMs, requests: e.requests,
+    candidates: result.candidates, skipped: result.skipped, failed: result.failed, latencyMs: e.elapsedMs, retrieval: e.retrieval.used,
+    queryEmbedMs: e.retrieval.queryEmbedMs, semanticMs: e.retrieval.scoreMs, queryCacheHit: e.retrieval.queryCache === "hit", requests: e.requests,
     tokens: e.tokens, cost: result.engine === "direct" ? { reportedUsd: 0, estimatedUsd: 0, unreportedRequests: 0 }
       : { reportedUsd: e.costUsd.reported, estimatedUsd: e.costUsd.estimated, unreportedRequests: e.costUsd.unreportedRequests },
     cacheHits: e.cacheHits,
@@ -537,11 +614,14 @@ function summarize(group: CaseReport[]): BenchmarkSummary {
     pass: group[0].pass, scale: group[0].scale, cases: group.length, errors: group.length - ok.length,
     truncated: ok.filter(c => !c.complete).length,
     skippedCandidates: sum(group.map(c => c.skipped)), failedCandidates: sum(group.map(c => c.failed)),
-    recallAtK: mean(values("recallAtK")), precisionAtK: mean(values("precisionAtK")), mrr: mean(values("reciprocalRank")),
+    recallAtK: mean(values("recallAtK")), recallAt50: mean(values("recallAt50")), precisionAtK: mean(values("precisionAtK")), mrr: mean(values("reciprocalRank")),
     evidence: mean(flags("evidence")), falsePositives: sum(values("falsePositives")),
     unanswerableCorrect: mean(flags("unanswerableCorrect")), unanswerableCases: values("unanswerableCorrect").length,
     directPrecision: mean(values("directPrecision")), directRecall: mean(values("directRecall")),
     latencyMs: mean(ok.map(c => c.latencyMs)),
+    queryEmbedMs: mean(values("queryEmbedMs")),
+    semanticMs: mean(values("semanticMs")),
+    queryCacheHits: group.filter(c => c.queryCacheHit).length,
     requests: sum(group.map(c => c.requests)),
     tokens: { input: sum(group.map(c => c.tokens.input)), output: sum(group.map(c => c.tokens.output)) },
     cost: {

@@ -29,6 +29,11 @@ function workerOverride() {
   return { path, digest: createHash("sha256").update(readFileSync(path)).digest("hex").slice(0, 16) };
 }
 
+/** Whether the configured model can run: installed, or replaced by a development worker. */
+export function modelReady(settings: Settings) {
+  return !!workerOverride() || installState(settings.embedding.model.name, settings.embedding.model.quantization).installed;
+}
+
 /** The profile the settings select, without starting anything. */
 export function configuredProfile(settings: Settings): Profile {
   return profileOf(settings.embedding.model.name, settings.embedding.model.quantization, workerOverride());

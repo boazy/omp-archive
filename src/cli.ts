@@ -24,12 +24,12 @@ function print<C extends QueryCommand>(view: C, result: QueryResults[C], options
   console.log(isText(options) ? renderQuery(view, result, process.stdout.columns || 80) : JSON.stringify(result, null, 2));
 }
 
-function query<C extends QueryCommand>(view: C, options: Output, read: (store: Store) => QueryResults[C]) {
+function query<C extends QueryCommand>(view: C, options: Output, read: (store: Store) => QueryResults[C], writable = false) {
   const { database } = paths();
   if (!existsSync(database)) {
     throw new Error(`No archive found at ${database}.\nRun '${NAME} source scan' to preview sessions, then '${NAME} source import --no-extract' to save them locally.`);
   }
-  const store = new Store(database, true);
+  const store = new Store(database, !writable);
   try { print(view, read(store), options); } finally { store.close(); }
 }
 
@@ -103,8 +103,10 @@ const session = group(program, "session", "List, search and read archived sessio
 outputOptions(session.command("list")
   .summary("List archived sessions, most recent first")
   .description("List archived sessions by their last activity. Filters narrow the list without search words.")
-  .addOption(project()).addOption(tag()).addOption(limit()))
-  .addHelpText("after", examples("session list", "session list -t storage -l 5"))
+  .addOption(project()).addOption(tag())
+  .option("--id <pattern>", "Match session slugs: desk-* (prefix), *-lamp (suffix), *-office-* (word), or a slug or ID prefix", nonempty)
+  .addOption(limit()))
+  .addHelpText("after", examples("session list", "session list -t storage -l 5", "session list --id 'desk-*'"))
   .action(options => query("sessions", options, store => store.sessions(options)));
 
 outputOptions(session.command("search")
@@ -121,7 +123,7 @@ for (const view of ["show", "tree"] as const) {
     .summary(tree ? "Browse branches and find message IDs" : "Read a conversation or one branch")
     .description(tree ? `View the branches of an archived session. Pass a message ID to '${NAME} session show --leaf' to read the conversation up to that point.`
       : `Read the messages of an archived session. Use '${NAME} session tree' to find a message ID, then --leaf to follow only that branch.`)
-    .argument("<session>", "Session ID or unique prefix", nonempty)
+    .argument("<session>", "Session slug, ID, or a unique prefix of either", nonempty)
     .option("--leaf <entry>", "Show only the path from the first message to this ID", value => EntryId.parse(nonempty(value))))
     .addHelpText("after", examples(`session ${view} 019c62`, `session ${view} 019c62 --leaf 01234567`))
     .action((id, options) => query(view, options, store => store.show(store.resolve(id), tree, options.leaf)));
@@ -146,7 +148,7 @@ outputOptions(message.command("search")
 outputOptions(message.command("show")
   .summary("Read one archived message")
   .description("Print one archived message with its author, time, model and preservation details.")
-  .argument("<entry@session>", "Message ID, then @ and the session ID or a unique prefix", messageRef))
+  .argument("<entry@session>", "Message ID, then @ and the session slug or ID", messageRef))
   .addHelpText("after", examples("message show 0a1b2c3d@019c62"))
   .action((ref, options) => query("message", options, store => store.message(store.resolve(ref.session), ref.entry)));
 
@@ -176,6 +178,13 @@ factFilters(fact.command("search")
   .action((terms, options) => query("facts", options, store => store.facts(terms, {
     ...options, session: options.session ? store.resolve(options.session) : undefined,
   })));
+
+outputOptions(fact.command("show")
+  .summary("Show one fact with its sources")
+  .description("Show a fact by its short ID or by SESSION/FACT-SLUG. A retired fact stays readable but never points to a different claim.")
+  .argument("<fact>", "Short fact ID, such as 4f4, or session-slug/fact-slug", nonempty))
+  .addHelpText("after", examples("fact show 4f4", "fact show desk-lamp/bulb-choice"))
+  .action((ref, options) => query("fact", options, store => store.fact(ref)));
 
 program.commandsGroup("Archive OMP sessions:");
 
@@ -245,7 +254,7 @@ for (const view of ["stats", "verify"] as const) {
     .description(view === "stats" ? "Count saved messages, facts and tags. See how many sessions have summaries."
       : "Check the SQLite database and its references without changing the archive. A failed check returns a nonzero exit code."))
     .addHelpText("after", examples(`db ${view}`, `db ${view} -j`))
-    .action(options => query(view, options, store => store[view]()));
+    .action(options => query(view, options, store => store[view](), view === "verify"));
 }
 
 const job = group(program, "job", "Schedule daily maintenance",

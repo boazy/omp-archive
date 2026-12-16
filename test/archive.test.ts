@@ -81,7 +81,7 @@ test("a sibling cannot provide evidence or influence the other branch", async ()
   expect(prompts[1]).not.toContain("SQLite");
 });
 
-test("search, trace and replace a branched session atomically", async () => {
+test("search, trace and update a branched session in place", async () => {
   const store = new Store(":memory:");
   try {
     const messages = await Promise.all(conversation.messages.map(m => preserve(m, settings)));
@@ -99,9 +99,14 @@ test("search, trace and replace a branched session atomically", async () => {
     const invalid = { ...evidence, facts: [{ ...decision, sources: [advice.id] }] };
     expect(() => store.save(conversation, messages, invalid)).toThrow();
     expect(store.verify()).toMatchObject({ sessions: 1, facts: 1, messages: 4, extracted: 1 });
+    // A new import without extraction keeps earlier facts that still have evidence and marks them outdated.
     store.save({ ...conversation, modified: 5 }, messages.slice(0, 3));
     expect(store.searchMessages(["DuckDB"], { limit: 5 })).toEqual([]);
-    expect(store.searchSessions(["embedded"], { limit: 5 })).toEqual([]);
-    expect(store.verify()).toMatchObject({ sessions: 1, facts: 0, messages: 3, extracted: 0 });
+    expect(store.verify()).toMatchObject({ sessions: 1, facts: 1, messages: 3, extracted: 0 });
+    expect(store.show(conversation.id, false).extraction_status).toBe("outdated");
+    // Without its only source the fact is retired, not deleted.
+    store.save({ ...conversation, modified: 6 }, messages.slice(0, 2));
+    expect(store.verify()).toMatchObject({ facts: 0, messages: 2 });
+    expect(store.fact("1").retired).toBeNumber();
   } finally { store.close(); }
 });

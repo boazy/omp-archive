@@ -1,6 +1,6 @@
 import type { Settings } from "./config";
 import type { EntryId, SessionId } from "./domain";
-import type { ArchivedMessage, FactRecord, SearchHit, SessionListing, SessionView, Stats } from "./store";
+import type { ArchivedMessage, FactDetail, FactRecord, SearchHit, SessionListing, SessionView, Stats } from "./store";
 
 // Human-readable terminal output for query commands. Plain text only: spaces, line breaks and a few
 // box-drawing characters, so it stays readable without color.
@@ -19,6 +19,7 @@ export interface QueryResults {
   sessions: SessionListing[];
   search: SearchHit[];
   facts: FactRecord[];
+  fact: FactDetail;
   tree: SessionView;
   show: SessionView;
   message: ArchivedMessage & { session: SessionId };
@@ -33,6 +34,7 @@ const renderers: { [C in QueryCommand]: (result: QueryResults[C], width: number)
   sessions: renderListing,
   search: renderHits,
   facts: renderFacts,
+  fact: renderFact,
   tree: renderTree,
   show: renderShow,
   message: renderMessage,
@@ -186,7 +188,7 @@ function renderListing(sessions: SessionListing[], width: number) {
   if (!sessions.length) return ["No archived sessions match.", ...wrap("Remove the --tag and --project filters.", width)];
   const lines = [sessions.length === 1 ? "1 recent session" : `${count(sessions.length)} recent sessions`];
   for (const s of sessions) {
-    lines.push("", ...paragraph(s.title, width), `  ${inline(s.id)}`, `  ${date(s.modified)}  ${inline(s.project)}`);
+    lines.push("", ...paragraph(s.title, width), `  ${inline(s.slug)}  ${inline(s.id)}`, `  ${date(s.modified)}  ${inline(s.project)}`);
     if (s.summary) {
       const summary = paragraph(s.summary, width, "  ");
       lines.push(...summary.slice(0, 3));
@@ -202,7 +204,7 @@ function renderHits(hits: SearchHit[], width: number) {
   const sessions = Map.groupBy(hits, hit => hit.id);
   const lines = [`${plural(hits.length, "match", "matches")} in ${plural(sessions.size, "session")}`];
   for (const [id, group] of sessions) {
-    lines.push("", ...paragraph(group[0].title, width), `  ${inline(id)}`, `  ${inline(group[0].project)}`);
+    lines.push("", ...paragraph(group[0].title, width), `  ${inline(group[0].slug)}  ${inline(id)}`, `  ${inline(group[0].project)}`);
     for (const hit of group) {
       lines.push(hit.entry === null ? "  Session details" : `  ${inline(hit.entry)}  ${hit.role}`);
       lines.push(...wrap(excerpt(hit.snippet), width, "    "));
@@ -220,24 +222,41 @@ function renderFacts(facts: FactRecord[], width: number) {
 Sessions archived with --no-extract have no facts.`, width)];
   }
   const lines = [plural(facts.length, "fact")];
-  for (const f of facts) {
-    const sources = f.sources.map(inline).join(", ");
-    lines.push("", ...paragraph(f.subject, width), ...paragraph(f.content, width, "  "));
-    if (f.reason?.trim()) lines.push(...paragraph(`Reason: ${f.reason}`, width, "  "));
-    lines.push(`  ${f.kind}, ${f.status}, ${date(f.timestamp)}`,
-      ...wrap(`Session ${inline(f.session)}, ${f.sources.length === 1 ? "entry" : "entries"} ${sources}`, width, "  "));
+  for (const f of facts) lines.push("", ...factBlock(f, width));
+  lines.push("", ...hint("Read a fact with its evidence:", "ompa fact show FACT", width));
+  return lines;
+}
+
+function factBlock(f: FactRecord, width: number) {
+  const sources = f.sources.map(inline).join(", ");
+  const lines = [`${f.id}  ${inline(f.session_slug)}/${inline(f.slug)}`, ...paragraph(f.subject, width, "  "),
+    ...paragraph(f.content, width, "  ")];
+  if (f.reason?.trim()) lines.push(...paragraph(`Reason: ${f.reason}`, width, "  "));
+  lines.push(`  ${f.kind}, ${f.status}, ${date(f.timestamp)}`,
+    ...wrap(`Session ${inline(f.session)}, ${f.sources.length === 1 ? "entry" : "entries"} ${sources}`, width, "  "));
+  return lines;
+}
+
+function renderFact(f: FactDetail, width: number) {
+  const lines = factBlock(f, width);
+  if (f.retired !== null) {
+    lines.unshift(...wrap(`This fact was retired on ${date(f.retired)} and is kept only for reference.`, width));
+    lines.push(...wrap(f.replacements.length ? `Possible replacements: ${f.replacements.join(", ")}. Check them before relying on one.`
+      : "No replacement was found.", width, "  "));
   }
-  lines.push("", ...hint("Read a source in context:", "ompa session show SESSION --leaf ENTRY", width));
+  const first = f.sources[0];
+  if (first) lines.push("", ...hint("Read the first source in context:", `ompa session show ${inline(f.session_slug)} --leaf ${inline(first)}`, width));
   return lines;
 }
 
 // tree and show
 
 function header(view: SessionView, width: number) {
-  const extraction = view.prompt_version === null ? "not extracted"
-    : `extracted by ${view.extraction_models.map(inline).join(", ") || "an unknown model"}`;
+  const models = view.extraction_models.map(inline).join(", ") || "an unknown model";
+  const extraction = { none: "not extracted", complete: `extracted by ${models}`, failed: "extraction failed",
+    outdated: `extracted by ${models} from an earlier version of the session` }[view.extraction_status];
   const lines = [...paragraph(view.title, width), ...fields([
-    ["Session", inline(view.id)],
+    ["Session", `${inline(view.slug)}  ${inline(view.id)}`],
     ["Project", inline(view.project)],
     ["Created", date(view.created)],
     ["Modified", date(view.modified)],

@@ -123,7 +123,12 @@ test("scan and no-model archive select isolated OMP sessions without altering so
   expect(JSON.parse(box.run("message", "search", "-t", "absent", "windmill"))).toEqual([]);
   expect(JSON.parse(box.run("message", "search", "--", "--help"))).toEqual([]);
   expect(JSON.parse(box.run("session", "list"))).toMatchObject([{ id, title: "A fixture" }]);
-  expect(JSON.parse(box.run("session", "search", "fixture"))).toMatchObject([{ id, entry: null }]);
+  expect(JSON.parse(box.run("session", "search", "fixture"))).toMatchObject([{ id, slug: "fixture-notes", entry: null }]);
+  expect(JSON.parse(box.run("session", "list", "--id", "fixture-*"))).toMatchObject([{ id }]);
+  expect(JSON.parse(box.run("session", "list", "--id", "*-other"))).toEqual([]);
+  expect(JSON.parse(box.run("message", "show", "01234567@fixture-notes")).text).toBe("Locate the windmill");
+  expect(() => box.run("fact", "show", "zz")).toThrow("Fact not found");
+  expect(() => box.run("fact", "show", "fixture-notes/none")).toThrow("Fact not found");
   expect(JSON.parse(box.run("fact", "list", "-s", "019c62", "-S", "windmill"))).toEqual([]);
   expect(JSON.parse(box.run("fact", "search", "windmill"))).toEqual([]);
   expect(JSON.parse(box.run("session", "show", "019c62", "--leaf", "01234567")).messages).toMatchObject([{ text: "Locate the windmill" }]);

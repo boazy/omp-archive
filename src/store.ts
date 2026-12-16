@@ -1,61 +1,26 @@
 import { Database } from "bun:sqlite";
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
-import { EntryId, SessionId, type Conversation, type Message, type ModelId, type SessionInfo } from "./domain";
+import { EntryId, type Conversation, type Message, type ModelId, SessionId } from "./domain";
 import { promptVersion, type Fact, type Knowledge } from "./extract";
+import { FactId, factSlug, type FactSlug, type SessionSlug, titleSlugs } from "./ids";
 import type { SavedMessage } from "./preserve";
+import { migrate, needsMigration, pickSessionSlug, reverse, SchemaError, uniqueSlug } from "./schema";
 
 // These ordinal values are part of the file format. Append new levels, never reorder them.
 const efforts = ["off", "minimal", "low", "medium", "high", "xhigh", "max", "persistent"] as const;
-const schema = `
-CREATE TABLE sessions (
-  id TEXT PRIMARY KEY, project TEXT NOT NULL, title TEXT NOT NULL, created INTEGER NOT NULL,
-  modified INTEGER NOT NULL, archived INTEGER NOT NULL, lineage TEXT, leaf TEXT,
-  summary TEXT, prompt_version INTEGER, extraction_models TEXT
-);
-CREATE TABLE models (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);
-CREATE TABLE messages (
-  id INTEGER PRIMARY KEY, session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-  entry TEXT NOT NULL, parent TEXT, timestamp INTEGER NOT NULL, role TEXT NOT NULL,
-  body TEXT NOT NULL, model_id INTEGER REFERENCES models(id), effort INTEGER,
-  advisor TEXT, severity TEXT, label TEXT, original_bytes INTEGER NOT NULL,
-  preservation TEXT NOT NULL, shortened_by INTEGER REFERENCES models(id),
-  UNIQUE(session,entry), FOREIGN KEY(session,parent) REFERENCES messages(session,entry) DEFERRABLE INITIALLY DEFERRED
-);
-CREATE INDEX parent_lookup ON messages(session,parent);
-CREATE TABLE session_tags (
-  session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, tag TEXT NOT NULL,
-  PRIMARY KEY(session,tag)
-) WITHOUT ROWID;
-CREATE INDEX tag_lookup ON session_tags(tag);
-CREATE TABLE facts (
-  id INTEGER PRIMARY KEY, session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-  kind TEXT NOT NULL, subject TEXT NOT NULL, content TEXT NOT NULL, reason TEXT, status TEXT NOT NULL
-);
-CREATE INDEX session_facts ON facts(session);
-CREATE TABLE fact_sources (
-  fact INTEGER NOT NULL REFERENCES facts(id) ON DELETE CASCADE,
-  message INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
-  PRIMARY KEY(fact,message)
-) WITHOUT ROWID;
-CREATE INDEX message_facts ON fact_sources(message);
-CREATE VIRTUAL TABLE message_index USING fts5(body, content='messages', content_rowid='id');
-CREATE TRIGGER index_message AFTER INSERT ON messages BEGIN
-  INSERT INTO message_index(rowid,body) VALUES (new.id,new.body);
-END;
-CREATE TRIGGER unindex_message AFTER DELETE ON messages BEGIN
-  INSERT INTO message_index(message_index,rowid,body) VALUES('delete',old.id,old.body);
-END;
-CREATE VIRTUAL TABLE catalog USING fts5(body);
-CREATE TRIGGER unindex_session AFTER DELETE ON sessions BEGIN
-  DELETE FROM catalog WHERE rowid=old.rowid;
-END;
-PRAGMA user_version=1;`;
+/** Bump when the way messages are converted or preserved changes. Facts are versioned separately. */
+export const preservationVersion = 1;
 
 export interface Filters {
   project?: string;
   tag?: string;
   limit: number;
+}
+
+export interface SessionFilters extends Filters {
+  /** A slug pattern such as `desk-*`, `*-lamp` or `*-office-*`, or a slug or OMP ID prefix. */
+  id?: string;
 }
 
 export interface FactFilters extends Filters {
@@ -71,18 +36,19 @@ export interface Stats {
   tags: number;
 }
 
-// Search without words lists recent sessions.
 export interface SessionListing {
   id: SessionId;
+  slug: SessionSlug;
   title: string;
   project: string;
   modified: number;
   summary: string | null;
 }
 
-// A hit without an entry matched the session's title, project, summary, tags or facts.
+// A hit without an entry matched the session's title, summary or tags.
 export interface SearchHit {
   id: SessionId;
+  slug: SessionSlug;
   project: string;
   title: string;
   entry: EntryId | null;
@@ -91,11 +57,22 @@ export interface SearchHit {
   score: number;
 }
 
-export interface FactRecord extends Omit<Fact, "reason" | "sources"> {
+export interface FactRecord extends Omit<Fact, "reason" | "sources" | "slug"> {
+  id: FactId;
+  slug: FactSlug;
   session: SessionId;
+  session_slug: SessionSlug;
   reason: string | null;
+  /** Time of the latest supporting message. */
   timestamp: number;
   sources: EntryId[];
+}
+
+export interface FactDetail extends FactRecord {
+  /** When this fact stopped being current, or null. A retired ID never points to another claim. */
+  retired: number | null;
+  /** Facts that may replace a retired fact. Check them before relying on one. */
+  replacements: FactId[];
 }
 
 export interface ArchivedMessage {
@@ -114,8 +91,11 @@ export interface ArchivedMessage {
   text: string;
 }
 
+export type ExtractionStatus = "none" | "complete" | "outdated" | "failed";
+
 export interface SessionView {
   id: SessionId;
+  slug: SessionSlug;
   title: string;
   project: string;
   created: number;
@@ -124,13 +104,16 @@ export interface SessionView {
   lineage: string | null;
   leaf: EntryId | null;
   summary: string | null;
-  prompt_version: number | null;
+  extraction_status: ExtractionStatus;
+  extraction_version: number | null;
   extraction_models: ModelId[];
   tags: string[];
   messages: ArchivedMessage[];
 }
 
 type Params = (string | number | null)[];
+type MessageRow = Omit<ArchivedMessage, "effort"> & { effort: number | null };
+type FactRow = Omit<FactRecord, "id" | "sources"> & { public: number; sources: string };
 
 // Every word must match. Quoting keeps punctuation and FTS operators literal.
 const all = (words: string[]) => words.map(word => `"${word.replaceAll('"', '""')}"`).join(" AND ");
@@ -138,45 +121,121 @@ const all = (words: string[]) => words.map(word => `"${word.replaceAll('"', '""'
 const filterSql = `(?1 IS NULL OR s.project=?1) AND
   (?2 IS NULL OR EXISTS(SELECT 1 FROM session_tags WHERE session=s.id AND tag=?2))`;
 
+const messageColumns = (body: string) => `m.entry,m.parent,m.timestamp,m.role,m.advisor,m.severity,m.label,
+  models.name model,m.effort,m.preservation,m.original_bytes,shortener.name shortened_by,${body} text
+  FROM messages m LEFT JOIN models ON m.model_id=models.id LEFT JOIN models shortener ON m.shortened_by=shortener.id`;
+
+const factColumns = (extra = "") => `f.public,f.slug,s.id session,s.slug session_slug,f.kind,f.subject,f.content,f.reason,f.status,
+  f.timestamp,${extra}(SELECT json_group_array(m.entry) FROM fact_sources fs JOIN messages m ON m.id=fs.message WHERE fs.fact=f.id) sources
+  FROM facts f JOIN sessions s ON s.id=f.session`;
+
+const toMessage = (m: MessageRow): ArchivedMessage => ({ ...m, effort: m.effort === null ? null : efforts[m.effort] });
+const toFact = ({ public: n, sources, ...row }: FactRow): FactRecord => ({ id: FactId.of(n), ...row, sources: JSON.parse(sources) });
+
+/** Collapses case, Unicode forms and spacing so that a rephrased extraction can match the same claim. */
+function normalizeClaim(text: string) {
+  return text.normalize("NFKC").toLowerCase().replace(/\s+/g, " ").replace(/[\s.!?。]+$/u, "").trim();
+}
+
 export class Store {
   private db: Database;
 
+  /** Opens and, when needed, upgrades the archive. A query may be the first command after an update. */
   constructor(file: string, readonly = false) {
-    if (!readonly && file !== ":memory:") mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-    this.db = new Database(file, { readonly, create: !readonly, strict: true });
-    this.db.exec("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000");
-    const version = this.db.query("PRAGMA user_version").values()[0][0];
-    if (version === 0 && !readonly) this.db.transaction(() => this.db.exec(schema)).immediate();
-    else if (version !== 1) throw new Error(`Unsupported archive version ${version}`);
+    if (file === ":memory:") {
+      this.db = Store.connect(file, false);
+      migrate(this.db);
+      return;
+    }
+    if (!readonly) mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    this.db = Store.connect(file, readonly);
+    if (needsMigration(this.db)) {
+      this.db.close();
+      Store.upgrade(file);
+      this.db = Store.connect(file, readonly);
+    }
+  }
+
+  private static connect(file: string, readonly: boolean) {
+    const db = new Database(file, { readonly, create: !readonly, strict: true });
+    db.exec("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000");
+    return db;
+  }
+
+  /** Upgrades the archive in one transaction after keeping a private copy of the previous format beside it. */
+  private static upgrade(file: string) {
+    let db: Database | undefined;
+    try {
+      db = Store.connect(file, false);
+      const version = db.query<{ user_version: number }, []>("PRAGMA user_version").get()!.user_version;
+      const backup = `${file}.v${version}.bak`;
+      if (version > 0 && !existsSync(backup)) {
+        const mask = process.umask(0o077);
+        try { db.run("VACUUM INTO ?", [backup]); } finally { process.umask(mask); }
+      }
+      migrate(db);
+    } catch (error) {
+      if (error instanceof SchemaError) throw error;
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new Error(`Could not upgrade the archive at ${file}: ${reason}\nThe archive is unchanged. Close other ompa processes, check that the file is writable, and run the command again.`);
+    } finally {
+      db?.close();
+    }
   }
 
   close() { this.db.close(); }
 
-  current(info: SessionInfo, needFacts: boolean) {
-    const row = this.db.query("SELECT modified, prompt_version FROM sessions WHERE id=?").get(info.id) as
-      { modified: number; prompt_version: number | null } | null;
-    return row?.modified === info.modified && (!needFacts || row.prompt_version === promptVersion);
+  current(info: { id: SessionId; modified: number }, needFacts: boolean) {
+    const row = this.db.query("SELECT modified, extraction_version, extraction_status FROM sessions WHERE id=?").get(info.id) as
+      { modified: number; extraction_version: number | null; extraction_status: ExtractionStatus } | null;
+    return row?.modified === info.modified
+      && (!needFacts || (row.extraction_version === promptVersion && row.extraction_status === "complete"));
   }
 
-  save(info: Conversation, messages: SavedMessage[], knowledge?: Knowledge) {
+  has(id: SessionId) {
+    return !!this.db.query("SELECT 1 FROM sessions WHERE id=?").get(id);
+  }
+
+  /** The first candidate slug no other session uses. */
+  freeSlug(candidates: SessionSlug[]) {
+    return candidates.find(slug => !this.db.query("SELECT 1 FROM sessions WHERE slug=?").get(slug));
+  }
+
+  /**
+   * Saves a session in place. The session keeps its slug and its facts keep their numbers. Messages
+   * that disappeared are removed; facts left without any supporting message are retired.
+   * Without new knowledge, earlier facts stay and the extraction is marked outdated.
+   */
+  save(info: Conversation, messages: SavedMessage[], knowledge?: Knowledge, slugs: SessionSlug[] = []) {
     const db = this.db;
     const putModel = db.query("INSERT OR IGNORE INTO models(name) VALUES (?)");
     const putMessage = db.query(`INSERT INTO messages(session,entry,parent,timestamp,role,body,model_id,effort,
       advisor,severity,label,original_bytes,preservation,shortened_by)
-      VALUES(?,?,?,?,?,?,(SELECT id FROM models WHERE name=?),?,?,?,?,?,?,(SELECT id FROM models WHERE name=?))`);
-    const putFact = db.query("INSERT INTO facts(session,kind,subject,content,reason,status) VALUES(?,?,?,?,?,?)");
-    const putSource = db.query(`INSERT INTO fact_sources(fact,message)
-      VALUES(?,(SELECT id FROM messages WHERE session=? AND entry=? AND (? != 'decision' OR role='assistant')))`);
+      VALUES(?1,?2,?3,?4,?5,?6,(SELECT id FROM models WHERE name=?7),?8,?9,?10,?11,?12,?13,(SELECT id FROM models WHERE name=?14))
+      ON CONFLICT(session,entry) DO UPDATE SET parent=excluded.parent,timestamp=excluded.timestamp,role=excluded.role,
+        body=excluded.body,model_id=excluded.model_id,effort=excluded.effort,advisor=excluded.advisor,severity=excluded.severity,
+        label=excluded.label,original_bytes=excluded.original_bytes,preservation=excluded.preservation,shortened_by=excluded.shortened_by
+      WHERE (parent,timestamp,role,body,model_id,effort,advisor,severity,label,original_bytes,preservation,shortened_by)
+        IS NOT (excluded.parent,excluded.timestamp,excluded.role,excluded.body,excluded.model_id,excluded.effort,excluded.advisor,
+        excluded.severity,excluded.label,excluded.original_bytes,excluded.preservation,excluded.shortened_by)`);
     db.transaction(() => {
-      if (db.query("SELECT 1 FROM sessions WHERE id=? AND modified>?").get(info.id, info.modified)) {
-        throw new Error(`Newer archive exists for ${info.id}`);
+      const prior = db.query("SELECT modified, extraction_status FROM sessions WHERE id=?").get(info.id) as
+        { modified: number; extraction_status: ExtractionStatus } | null;
+      if (prior && prior.modified > info.modified) throw new Error(`Newer archive exists for ${info.id}`);
+      const now = Date.now();
+      if (!prior) {
+        const slug = pickSessionSlug(info.id, [...slugs, ...titleSlugs(info.title)],
+          candidate => !!db.query("SELECT 1 FROM sessions WHERE slug=?").get(candidate));
+        db.run(`INSERT INTO sessions(id,slug,slug_reversed,project,title,created,modified,archived,lineage,leaf,
+          preservation_version,extraction_status) VALUES(?,?,?,?,?,?,?,?,?,?,?,'none')`,
+          [info.id, slug, reverse(slug), info.project, info.title, info.created, info.modified, now,
+            info.parentSession ?? null, info.leaf ?? null, preservationVersion]);
+        for (const word of slug.split("-")) db.run("INSERT OR IGNORE INTO session_slug_words VALUES(?,?)", [word, info.id]);
+      } else {
+        db.run(`UPDATE sessions SET project=?,title=?,created=?,modified=?,archived=?,lineage=?,leaf=?,preservation_version=?
+          WHERE id=?`, [info.project, info.title, info.created, info.modified, now, info.parentSession ?? null,
+          info.leaf ?? null, preservationVersion, info.id]);
       }
-      db.run("DELETE FROM sessions WHERE id=?", [info.id]);
-      const { lastInsertRowid } = db.run(`INSERT INTO sessions(id,project,title,created,modified,archived,lineage,
-        leaf,summary,prompt_version,extraction_models) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-        [info.id, info.project, info.title, info.created, info.modified, Date.now(), info.parentSession ?? null,
-          info.leaf ?? null, knowledge?.summary ?? null, knowledge ? promptVersion : null,
-          knowledge ? JSON.stringify(knowledge.models) : null]);
       for (const m of messages) {
         if (m.model) putModel.run(m.model);
         if (m.shortenedBy) putModel.run(m.shortenedBy);
@@ -184,24 +243,93 @@ export class Store {
           m.effort ? efforts.indexOf(m.effort) : null, m.advisor ?? null, m.severity ?? null, m.label ?? null,
           m.originalBytes, m.preservation, m.shortenedBy ?? null);
       }
-      const metadata = [info.title, info.project];
-      if (knowledge) {
-        metadata.push(knowledge.summary, ...knowledge.tags);
-        for (const tag of knowledge.tags) db.query("INSERT INTO session_tags VALUES(?,?)").run(info.id, tag);
-        for (const f of knowledge.facts) {
-          if (!f.sources.length) throw new Error("Fact without sources");
-          const fact = putFact.run(info.id, f.kind, f.subject, f.content, f.reason ?? null, f.status);
-          for (const entry of f.sources) putSource.run(fact.lastInsertRowid, info.id, entry, f.kind);
-          metadata.push(f.subject, f.content, f.reason ?? "");
-        }
-      }
-      db.query("INSERT INTO catalog(rowid,body) VALUES(?,?)").run(lastInsertRowid, metadata.join("\n"));
+      db.run("DELETE FROM messages WHERE session=? AND entry NOT IN (SELECT value FROM json_each(?))",
+        [info.id, JSON.stringify(messages.map(m => m.id))]);
+      if (knowledge) this.applyKnowledge(info.id, knowledge, now);
+      else if (prior?.extraction_status === "complete") db.run("UPDATE sessions SET extraction_status='outdated' WHERE id=?", [info.id]);
+      this.refreshFacts(info.id, now);
     }).immediate();
   }
 
+  /** Replaces a session's summary, tags and facts, keeping the numbers of facts that did not change. */
+  private applyKnowledge(session: SessionId, knowledge: Knowledge, now: number) {
+    const db = this.db;
+    db.run(`UPDATE sessions SET summary=?,extraction_version=?,extraction_models=?,extraction_status='complete',extraction_error=NULL
+      WHERE id=?`, [knowledge.summary, promptVersion, JSON.stringify(knowledge.models), session]);
+    db.run("DELETE FROM session_tags WHERE session=?", [session]);
+    for (const tag of knowledge.tags) db.run("INSERT OR IGNORE INTO session_tags VALUES(?,?)", [session, tag]);
+
+    type Old = { id: number; kind: string; content: string; sources: string };
+    const old = db.query<Old, [string]>(`SELECT f.id,f.kind,f.content,
+        (SELECT json_group_array(m.entry) FROM fact_sources fs JOIN messages m ON m.id=fs.message WHERE fs.fact=f.id) sources
+      FROM facts f WHERE f.session=? AND f.retired IS NULL`).all(session)
+      .map(row => ({ ...row, claim: `${row.kind}\n${normalizeClaim(row.content)}`, entries: new Set<string>(JSON.parse(row.sources)) }));
+    const incoming = knowledge.facts.map(fact => {
+      if (!fact.sources.length) throw new Error("Fact without sources");
+      return { fact, claim: `${fact.kind}\n${normalizeClaim(fact.content)}`, entries: new Set<string>(fact.sources) };
+    });
+    // Reuse a number only for the same normalized claim: first with identical sources, then with
+    // overlapping sources when the pairing is unambiguous on both sides.
+    const matches = new Map<number, (typeof old)[number]>();
+    const unused = new Set(old);
+    incoming.forEach((n, index) => {
+      const same = [...unused].find(o => o.claim === n.claim && o.entries.size === n.entries.size && [...o.entries].every(e => n.entries.has(e)));
+      if (same) { matches.set(index, same); unused.delete(same); }
+    });
+    const overlaps = (a: Set<string>, b: Set<string>) => [...a].some(e => b.has(e));
+    incoming.forEach((n, index) => {
+      if (matches.has(index)) return;
+      const candidates = [...unused].filter(o => o.claim === n.claim && overlaps(o.entries, n.entries));
+      if (candidates.length !== 1) return;
+      const rivals = incoming.filter((other, i) => !matches.has(i) && other.claim === n.claim && overlaps(candidates[0].entries, other.entries));
+      if (rivals.length === 1) { matches.set(index, candidates[0]); unused.delete(candidates[0]); }
+    });
+
+    const putSource = db.query(`INSERT INTO fact_sources(fact,message)
+      VALUES(?1,(SELECT id FROM messages WHERE session=?2 AND entry=?3 AND (?4 != 'decision' OR role='assistant')))`);
+    const slugTaken = (slug: string) => !!db.query("SELECT 1 FROM facts WHERE session=? AND slug=?").get(session, slug);
+    const created: { id: number; entries: Set<string> }[] = [];
+    incoming.forEach(({ fact, entries }, index) => {
+      const match = matches.get(index);
+      let id: number;
+      if (match) {
+        id = match.id;
+        db.run("UPDATE facts SET kind=?,subject=?,content=?,reason=?,status=? WHERE id=?",
+          [fact.kind, fact.subject, fact.content, fact.reason ?? null, fact.status, id]);
+        db.run("DELETE FROM fact_sources WHERE fact=?", [id]);
+      } else {
+        const { next } = db.query<{ next: number }, []>("UPDATE counters SET next=next+1 WHERE name='fact' RETURNING next-1 next").get()!;
+        const slug = uniqueSlug(factSlug(fact.subject), slugTaken);
+        id = Number(db.run(`INSERT INTO facts(public,session,slug,kind,subject,content,reason,status,timestamp)
+          VALUES(?,?,?,?,?,?,?,?,0)`, [next, session, slug, fact.kind, fact.subject, fact.content, fact.reason ?? null, fact.status]).lastInsertRowid);
+        created.push({ id, entries });
+      }
+      for (const entry of entries) putSource.run(id, session, entry, fact.kind);
+    });
+    for (const retired of unused) {
+      db.run("UPDATE facts SET retired=? WHERE id=?", [now, retired.id]);
+      for (const replacement of created) {
+        if (overlaps(retired.entries, replacement.entries)) db.run("INSERT OR IGNORE INTO fact_replacements VALUES(?,?)", [retired.id, replacement.id]);
+      }
+    }
+  }
+
+  /** Recomputes evidence times, retires facts without evidence and reindexes the session. */
+  private refreshFacts(session: SessionId, now: number) {
+    const db = this.db;
+    db.run(`UPDATE facts SET retired=? WHERE session=? AND retired IS NULL
+      AND NOT EXISTS(SELECT 1 FROM fact_sources WHERE fact=facts.id)`, [now, session]);
+    db.run(`UPDATE facts SET timestamp=(SELECT max(m.timestamp) FROM fact_sources fs JOIN messages m ON m.id=fs.message
+      WHERE fs.fact=facts.id) WHERE session=? AND retired IS NULL`, [session]);
+    const { rowid } = db.query<{ rowid: number }, [string]>("SELECT rowid FROM sessions WHERE id=?").get(session)!;
+    db.run("DELETE FROM session_index WHERE rowid=?", [rowid]);
+    db.run(`INSERT INTO session_index(rowid,title,summary,tags) SELECT s.rowid,s.title,coalesce(s.summary,''),
+      coalesce((SELECT group_concat(tag,' ') FROM session_tags WHERE session=s.id),'') FROM sessions s WHERE s.id=?`, [session]);
+  }
+
   stats() {
-    return this.db.query<Stats, []>(`SELECT count(*) sessions, count(summary) extracted,
-      (SELECT count(*) FROM messages) messages, (SELECT count(*) FROM facts) facts,
+    return this.db.query<Stats, []>(`SELECT count(*) sessions, count(*) FILTER (WHERE extraction_status='complete') extracted,
+      (SELECT count(*) FROM messages) messages, (SELECT count(*) FROM facts WHERE retired IS NULL) facts,
       (SELECT count(DISTINCT tag) FROM session_tags) tags FROM sessions`).get()!;
   }
 
@@ -210,37 +338,47 @@ export class Store {
     if (results.length !== 1 || results[0][0] !== "ok" || this.db.query("PRAGMA foreign_key_check").get()) {
       throw new Error("Archive integrity check failed");
     }
+    // Compares each external-content index with its table. This needs a writable connection but writes nothing.
+    for (const index of ["message_index", "fact_index"]) {
+      try {
+        this.db.run(`INSERT INTO ${index}(${index},rank) VALUES('integrity-check',1)`);
+      } catch (error) {
+        if (error instanceof Error && /corrupt/i.test(error.message)) throw new Error(`The ${index} search index does not match the archive`);
+        throw error;
+      }
+    }
     return this.stats();
   }
 
-  resolve(prefix: string): SessionId {
-    const rows = this.db.query(`SELECT id FROM sessions WHERE substr(id,1,length(?1))=?1
-      ORDER BY id=?1 DESC LIMIT 2`).values(prefix);
-    if (!rows.length) throw new Error("Session not found");
-    if (rows.length > 1 && rows[0][0] !== prefix) throw new Error("Ambiguous session prefix");
-    return SessionId.parse(rows[0][0]);
-  }
-
-  has(id: SessionId) {
-    return !!this.db.query("SELECT 1 FROM sessions WHERE id=?").get(id);
+  /** A session by OMP ID, slug, or a unique prefix of either. */
+  resolve(ref: string): SessionId {
+    const exact = this.db.query<{ id: SessionId }, [string]>("SELECT id FROM sessions WHERE id=?1 OR slug=?1").get(ref);
+    if (exact) return exact.id;
+    if (!/^[A-Za-z0-9._-]+$/.test(ref)) throw new Error(`Session not found: ${ref}`);
+    const rows = this.db.query<{ id: SessionId }, [string]>(`SELECT id FROM sessions WHERE id GLOB ?1||'*'
+      UNION SELECT id FROM sessions WHERE slug GLOB lower(?1)||'*' LIMIT 2`).all(ref);
+    if (!rows.length) throw new Error(`Session not found: ${ref}`);
+    if (rows.length > 1) throw new Error(`Ambiguous session prefix ${ref}. Add more characters or use the full slug.`);
+    return rows[0].id;
   }
 
   /** Recently active sessions first. */
-  sessions(filters: Filters): SessionListing[] {
-    return this.db.query<SessionListing, Params>(`SELECT s.id,s.title,s.project,s.modified,s.summary
-      FROM sessions s WHERE ${filterSql} ORDER BY s.modified DESC LIMIT ?3`)
-      .all(filters.project ?? null, filters.tag?.toLowerCase() ?? null, filters.limit);
+  sessions(filters: SessionFilters): SessionListing[] {
+    const pattern = filters.id === undefined ? { sql: "1", params: [] } : slugPattern(filters.id);
+    return this.db.query<SessionListing, Params>(`SELECT s.id,s.slug,s.title,s.project,s.modified,s.summary
+      FROM sessions s WHERE ${filterSql} AND ${pattern.sql} ORDER BY s.modified DESC LIMIT ?3`)
+      .all(filters.project ?? null, filters.tag?.toLowerCase() ?? null, filters.limit, ...pattern.params);
   }
 
   searchSessions(words: string[], filters: Filters): SearchHit[] {
-    return this.db.query<SearchHit, Params>(`SELECT s.id,s.project,s.title,NULL entry,NULL role,
-      snippet(catalog,0,'[',']','…',28) snippet,catalog.rank score
-      FROM catalog JOIN sessions s ON s.rowid=catalog.rowid WHERE ${filterSql} AND catalog MATCH ?4
+    return this.db.query<SearchHit, Params>(`SELECT s.id,s.slug,s.project,s.title,NULL entry,NULL role,
+      snippet(session_index,-1,'[',']','…',28) snippet,bm25(session_index,5,3,1) score
+      FROM session_index JOIN sessions s ON s.rowid=session_index.rowid WHERE ${filterSql} AND session_index MATCH ?4
       ORDER BY score LIMIT ?3`).all(filters.project ?? null, filters.tag?.toLowerCase() ?? null, filters.limit, all(words));
   }
 
   searchMessages(words: string[], filters: Filters & { session?: SessionId; role?: Message["role"] }): SearchHit[] {
-    return this.db.query<SearchHit, Params>(`SELECT s.id,s.project,s.title,m.entry,m.role,
+    return this.db.query<SearchHit, Params>(`SELECT s.id,s.slug,s.project,s.title,m.entry,m.role,
       snippet(message_index,0,'[',']','…',28) snippet, message_index.rank score
       FROM message_index JOIN messages m ON m.id=message_index.rowid JOIN sessions s ON s.id=m.session
       WHERE ${filterSql} AND message_index MATCH ?4 AND (?5 IS NULL OR s.id=?5) AND (?6 IS NULL OR m.role=?6)
@@ -248,36 +386,45 @@ export class Store {
       all(words), filters.session ?? null, filters.role ?? null);
   }
 
-  /** Facts containing every word in their subject, content or reason, newest evidence first. */
-  facts(words: string[], filters: FactFilters) {
-    const text = "lower(f.subject||' '||f.content||' '||coalesce(f.reason,''))";
-    const match = words.map((_, i) => `AND instr(${text},lower(?${i + 6}))>0`).join(" ");
-    return this.db.query<Omit<FactRecord, "sources"> & { sources: string }, Params>(`SELECT s.id session,f.kind,f.subject,f.content,f.reason,f.status,
-        max(m.timestamp) timestamp,json_group_array(m.entry) sources
-      FROM facts f JOIN sessions s ON s.id=f.session JOIN fact_sources fs ON fs.fact=f.id JOIN messages m ON m.id=fs.message
-      WHERE ${filterSql} AND (?4 IS NULL OR instr(lower(f.subject),lower(?4))>0) AND (?5 IS NULL OR s.id=?5) ${match}
-      GROUP BY f.id ORDER BY timestamp DESC LIMIT ?3`)
+  /** Current facts containing every word in their subject, content or reason, newest evidence first. */
+  facts(words: string[], filters: FactFilters): FactRecord[] {
+    const match = words.length ? "AND f.id IN (SELECT rowid FROM fact_index WHERE fact_index MATCH ?6)" : "";
+    return this.db.query<FactRow, Params>(`SELECT ${factColumns()}
+      WHERE f.retired IS NULL AND ${filterSql} AND (?4 IS NULL OR instr(lower(f.subject),lower(?4))>0)
+      AND (?5 IS NULL OR s.id=?5) ${match} ORDER BY f.timestamp DESC LIMIT ?3`)
       .all(filters.project ?? null, filters.tag?.toLowerCase() ?? null, filters.limit, filters.subject ?? null,
-        filters.session ?? null, ...words)
-      .map((row): FactRecord => ({ ...row, sources: JSON.parse(row.sources) }));
+        filters.session ?? null, ...(words.length ? [all(words)] : []))
+      .map(toFact);
+  }
+
+  /** A fact by its short ID (`4f4`) or `SESSION/FACT-SLUG`, including retired facts. */
+  fact(ref: string): FactDetail {
+    type Row = FactRow & { retired: number | null; key: number };
+    const select = `SELECT ${factColumns("f.retired,f.id key,")}`;
+    const slash = ref.lastIndexOf("/");
+    const row = slash < 0
+      ? this.db.query<Row, [number]>(`${select} WHERE f.public=?`).get(FactId.parse(ref).value)
+      : this.db.query<Row, [string, string]>(`${select} WHERE f.session=? AND f.slug=?`).get(this.resolve(ref.slice(0, slash)), ref.slice(slash + 1));
+    if (!row) throw new Error(`Fact not found: ${ref}`);
+    const { retired, key, ...fact } = row;
+    const replacements = this.db.query<{ public: number }, [number]>(`SELECT f.public FROM fact_replacements r
+      JOIN facts f ON f.id=r.replacement WHERE r.retired=? ORDER BY f.public`).all(key).map(r => FactId.of(r.public));
+    return { ...toFact(fact), retired, replacements };
   }
 
   /** One archived message with its full text. */
   message(session: SessionId, entry: EntryId): ArchivedMessage & { session: SessionId } {
-    const view = this.show(session, false, entry);
-    return { ...view.messages.at(-1)!, session };
+    const row = this.db.query<MessageRow, [string, string]>(`SELECT ${messageColumns("m.body")} WHERE m.session=? AND m.entry=?`).get(session, entry);
+    if (!row) throw new Error(`Message ${entry} is not in session ${session}`);
+    return { ...toMessage(row), session };
   }
 
   show(session: SessionId, tree: boolean, leaf?: EntryId): SessionView {
     type Info = Omit<SessionView, "extraction_models" | "tags" | "messages"> & { extraction_models: string | null };
-    type Row = Omit<ArchivedMessage, "effort"> & { effort: number | null };
     // resolve() returned this ID, so the session row exists.
-    const info = this.db.query<Info, [string]>(`SELECT id,title,project,created,modified,archived,lineage,leaf,summary,
-      prompt_version,extraction_models FROM sessions WHERE id=?`).get(session)!;
-    const rows = this.db.query<Row, [string]>(`SELECT m.entry,m.parent,m.timestamp,m.role,m.advisor,m.severity,m.label,
-      models.name model, m.effort,m.preservation,m.original_bytes,shortener.name shortened_by,
-      ${tree ? "substr(m.body,1,96)" : "m.body"} text
-      FROM messages m LEFT JOIN models ON m.model_id=models.id LEFT JOIN models shortener ON m.shortened_by=shortener.id
+    const info = this.db.query<Info, [string]>(`SELECT id,slug,title,project,created,modified,archived,lineage,leaf,summary,
+      extraction_status,extraction_version,extraction_models FROM sessions WHERE id=?`).get(session)!;
+    const rows = this.db.query<MessageRow, [string]>(`SELECT ${messageColumns(tree ? "substr(m.body,1,96)" : "m.body")}
       WHERE m.session=? ORDER BY m.id`).all(session);
     let selected = rows;
     if (leaf) {
@@ -294,6 +441,28 @@ export class Store {
     }
     return { ...info, extraction_models: JSON.parse(info.extraction_models ?? "[]"),
       tags: this.db.query<{ tag: string }, [string]>("SELECT tag FROM session_tags WHERE session=?").all(session).map(r => r.tag),
-      messages: selected.map(m => ({ ...m, effort: m.effort === null ? null : efforts[m.effort] })) };
+      messages: selected.map(toMessage) };
   }
 }
+
+/**
+ * SQL for a session slug pattern. `*` matches any text. Without `*`, the pattern is a prefix of the slug
+ * or the OMP ID. Prefix, suffix and whole-word parts narrow the search through indexes first.
+ */
+function slugPattern(text: string): { sql: string; params: string[] } {
+  const pattern = text.toLowerCase();
+  if (!/^[a-z0-9*-]+$/.test(pattern)) throw new Error("Use lowercase letters, digits, hyphens and * in --id patterns.");
+  if (!pattern.includes("*")) return { sql: "(s.slug GLOB ?4||'*' OR s.id GLOB ?4||'*')", params: [pattern] };
+  const parts = pattern.split("*");
+  const suffix = parts.at(-1)!;
+  const sql = ["s.slug GLOB ?4"];
+  const params = [pattern];
+  if (suffix) { sql.push(`s.slug_reversed GLOB ?${params.length + 4}||'*'`); params.push(reverse(suffix)); }
+  for (const word of parts.slice(1, -1).flatMap(part => part.split("-")).filter(Boolean)) {
+    sql.push(`EXISTS(SELECT 1 FROM session_slug_words w WHERE w.session=s.id AND w.word GLOB ?${params.length + 4}||'*')`);
+    params.push(word);
+  }
+  return { sql: `(${sql.join(" AND ")})`, params };
+}
+
+export { EntryId, SessionId };

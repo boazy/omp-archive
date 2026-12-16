@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { renderQuery } from "../src/display";
 import { EntryId, SessionId } from "../src/domain";
+import { SessionSlug } from "../src/ids";
 import type { ArchivedMessage, SessionView } from "../src/store";
 
 const id = SessionId.parse("019c625b-b900-7000-8000-000000000001");
@@ -15,8 +16,8 @@ function message(entry: string, parent: string | null, text: string, extra: Part
 
 function session(messages: ArchivedMessage[], extra: Partial<SessionView> = {}): SessionView {
   return {
-    id, title: "Storage choices", project: "/example", created: 1_700_000_000_000, modified: 1_700_000_000_000,
-    archived: 1_700_000_000_000, lineage: null, leaf: null, summary: null, prompt_version: null,
+    id, slug: SessionSlug.parse("storage-choices"), title: "Storage choices", project: "/example", created: 1_700_000_000_000, modified: 1_700_000_000_000,
+    archived: 1_700_000_000_000, lineage: null, leaf: null, summary: null, extraction_status: "none", extraction_version: null,
     extraction_models: [], tags: [], messages, ...extra,
   };
 }
@@ -55,7 +56,7 @@ test("untrusted escape sequences, control characters and bidi overrides never re
     expect(output).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/);
     expect(output).toContain("red text back");
   }
-  const hits = renderQuery("search", [{ id, project: "/p\x1b[1m", title: "T\x1b[5m", entry: EntryId.parse("q"), role: "user", snippet: "a [match]\x1b[8m", score: -1 }]);
+  const hits = renderQuery("search", [{ id, slug: SessionSlug.parse("storage-choices"), project: "/p\x1b[1m", title: "T\x1b[5m", entry: EntryId.parse("q"), role: "user", snippet: "a [match]\x1b[8m", score: -1 }]);
   expect(hits).not.toContain("\x1b");
   expect(hits).toContain("a [match]");
 });

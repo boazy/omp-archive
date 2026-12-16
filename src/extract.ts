@@ -154,6 +154,17 @@ function normalizeSlug<T extends typeof SessionSlug | typeof FactSlug>(schema: T
   return parsed.success ? parsed.data as z.infer<T> : undefined;
 }
 
+/** Requests and approximate input tokens (four bytes each) that extraction would send, before any reply. */
+export function estimateExtraction(messages: Message[], budget: number, title?: string) {
+  let requests = 0;
+  let bytes = 0;
+  for (const { context, batch } of chunks(messages, budget)) {
+    requests++;
+    bytes += Buffer.byteLength(prompt) + Buffer.byteLength(JSON.stringify({ title, context: context.map(inputRow), messages: batch.map(inputRow), known: [] }));
+  }
+  return { requests, inputTokens: Math.ceil(bytes / 4) };
+}
+
 /** Most recent facts from earlier chunks that a later chunk on the same branch may relate to. */
 const KNOWN_LIMIT = 24;
 

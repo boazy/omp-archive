@@ -136,6 +136,29 @@ export interface Coverage {
   groups?: CoverageGroup[];
 }
 
+export interface RebuildSelection {
+  session?: SessionId;
+  outdated?: boolean;
+  failed?: boolean;
+  all?: boolean;
+}
+
+export interface RebuildTarget {
+  id: SessionId;
+  slug: SessionSlug;
+  title: string;
+  status: ExtractionStatus;
+  /** Messages a model shortened at import. Facts can only use their shortened text. */
+  shortened: number;
+}
+
+/** How re-extracted facts matched earlier ones. */
+export interface Reconciliation {
+  kept: number;
+  added: number;
+  retired: number;
+}
+
 export interface FactDetail extends FactRecord {
   /** When this fact stopped being current, or null. A retired ID never points to another claim. */
   retired: number | null;
@@ -347,8 +370,37 @@ export class Store {
     }).immediate();
   }
 
+  /** Sessions selected for `fact rebuild`, with their archived messages in tree order. */
+  rebuildTargets(selection: RebuildSelection): RebuildTarget[] {
+    const where = new Where();
+    if (selection.session !== undefined) where.add("id=?", selection.session);
+    else if (selection.failed) where.add("extraction_status='failed'");
+    else if (selection.outdated) {
+      where.add("(extraction_status IN ('none','outdated') OR (extraction_status='complete' AND coalesce(extraction_version,0)<?))", promptVersion);
+    }
+    return this.db.query<RebuildTarget, Params>(`SELECT id,slug,title,extraction_status status,
+        (SELECT count(*) FROM messages WHERE session=s.id AND preservation='summarized') shortened
+      FROM sessions s WHERE ${where} ORDER BY created,id`).all(...where.params);
+  }
+
+  /** A session's archived messages, parents before children, as extraction reads them. */
+  archivedMessages(session: SessionId): Message[] {
+    return this.db.query<Message, [string]>("SELECT entry id,parent,timestamp,role,body text FROM messages WHERE session=? ORDER BY rowid")
+      .all(session);
+  }
+
+  /** Replaces a session's derived knowledge in one transaction, after extraction succeeded. */
+  rebuild(session: SessionId, knowledge: Knowledge): Reconciliation {
+    return this.db.transaction(() => {
+      const now = Date.now();
+      const result = this.applyKnowledge(session, knowledge, now);
+      this.refreshFacts(session, now);
+      return result;
+    }).immediate();
+  }
+
   /** Replaces a session's summary, tags and facts, keeping the numbers of facts that did not change. */
-  private applyKnowledge(session: SessionId, knowledge: Knowledge, now: number) {
+  private applyKnowledge(session: SessionId, knowledge: Knowledge, now: number): Reconciliation {
     const db = this.db;
     db.run(`UPDATE sessions SET summary=?,extraction_version=?,extraction_models=?,extraction_status='complete',extraction_error=NULL
       WHERE id=?`, [knowledge.summary, promptVersion, JSON.stringify(knowledge.models), session]);
@@ -416,6 +468,7 @@ export class Store {
         if (overlaps(retired.entries, replacement.entries)) db.run("INSERT OR IGNORE INTO fact_replacements VALUES(?,?)", [retired.id, replacement.id]);
       }
     }
+    return { kept: matches.size, added: created.length, retired: unused.size };
   }
 
   /** Recomputes evidence times, retires facts without evidence and reindexes the session. */

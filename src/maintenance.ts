@@ -8,12 +8,18 @@ import { alternativeSlugs, extract, type Knowledge } from "./extract";
 import type { SessionSlug } from "./ids";
 import { ModelCompletionError, openModel, type ModelClient } from "./models";
 import { preserve, type SavedMessage } from "./preserve";
+import { rebuildFacts } from "./rebuild";
 import { listSessions, readSession } from "./source";
 import { Store } from "./store";
 
 /** The CLI validates user input and passes one JSON request as `argv[2]`. */
 const Request = z.strictObject({
-  command: z.enum(["list", "scan", "import", "compress", "maintain"]),
+  command: z.enum(["list", "scan", "import", "compress", "maintain", "rebuild"]),
+  /** For rebuild: exactly one selector. The session may be a slug or prefix. */
+  rebuild: z.strictObject({ session: z.string().min(1).optional(), outdated: z.boolean().optional(), failed: z.boolean().optional(),
+    all: z.boolean().optional() }).refine(s => [s.session !== undefined, s.outdated, s.failed, s.all].filter(Boolean).length === 1, {
+    error: "Choose one of --session, --outdated, --failed or --all.",
+  }).optional(),
   olderThan: z.int().min(0).max(36500).optional(),
   project: z.string().min(1).optional(),
   session: SessionId.optional(),
@@ -36,6 +42,23 @@ async function main() {
   const settings = await loadSettings();
   const dryRun = command === "scan" || command === "list" || request.dryRun;
   const infer = settings.extraction.enabled && request.extract;
+  if (command === "rebuild") {
+    if (!request.rebuild) throw new Error("Choose one of --session, --outdated, --failed or --all.");
+    if (!settings.extraction.enabled && !dryRun) {
+      throw new Error("extraction.enabled is false in the configuration, so no text is sent to a model. Enable it to rebuild facts.");
+    }
+    const { database } = paths();
+    if (!existsSync(database)) throw new Error(`No archive found at ${database}.`);
+    const store = new Store(database, false);
+    try {
+      const { session, ...flags } = request.rebuild;
+      await rebuildFacts(store, session === undefined ? flags : { session: store.resolve(session) }, settings,
+        { dryRun, text, quiet }, () => openModel(settings.extraction));
+    } finally {
+      store.close();
+    }
+    return;
+  }
   if (command === "compress") {
     const result = await compress(request.olderThan ?? settings.compressAfterDays, dryRun, text && !quiet);
     if (text) { if (!quiet) console.log(describeCompression(result).join("\n")); }

@@ -62,8 +62,9 @@ function messageRef(value: string) {
   return { entry: EntryId.parse(value.slice(0, at)), session: value.slice(at + 1) };
 }
 
-type Operation = "list" | "scan" | "import" | "compress" | "maintain";
+type Operation = "list" | "scan" | "import" | "compress" | "maintain" | "rebuild";
 interface RunOptions extends Output {
+  rebuild?: { session?: string; outdated?: boolean; failed?: boolean; all?: boolean };
   project?: string;
   session?: SessionId;
   olderThan?: number;
@@ -76,7 +77,7 @@ interface RunOptions extends Output {
 // Only the worker loads the OMP SDK. Help and local queries never need a model.
 async function runWorker(command: Operation, options: RunOptions) {
   const payload = JSON.stringify({
-    command, olderThan: options.olderThan, project: options.project, session: options.session,
+    command, olderThan: options.olderThan, project: options.project, session: options.session, rebuild: options.rebuild,
     dryRun: command === "scan" || command === "list" || !!options.dryRun, extract: options.extract !== false,
     text: isText(options), verbose: !!options.verbose, quiet: !!options.quiet,
   });
@@ -248,6 +249,21 @@ outputOptions(fact.command("related")
   .argument("<fact>", "Short fact ID, such as 4f4, or session-slug/fact-slug", nonempty))
   .addHelpText("after", examples("fact related 4f4", "fact related desk-lamp/bulb-choice -j"))
   .action((ref, options) => query("related", options, store => store.related(ref)));
+
+outputOptions(fact.command("rebuild").usage("(--session <session> | --outdated | --failed | --all) [options]")
+  .summary("Extract facts again from archived messages")
+  .description("Run fact extraction again on archived messages, for example after an extraction update. The original OMP sessions are not needed. The configured extraction model receives the archived text. Each session is replaced in one step after its extraction succeeds; a failed session keeps its earlier facts. Facts that describe the same claim keep their IDs. Upgrades never rebuild automatically.")
+  .addOption(new Option("-s, --session <session>", "Rebuild one session, by slug, ID or unique prefix").argParser(nonempty).conflicts(["outdated", "failed", "all"]))
+  .addOption(new Option("--outdated", "Rebuild sessions whose facts are missing or older than the current extraction").conflicts(["failed", "all"]))
+  .addOption(new Option("--failed", "Retry sessions whose last extraction failed").conflicts("all"))
+  .option("--all", "Rebuild every session")
+  .addOption(preview()).addOption(quiet()), true)
+  .addHelpText("after", examples("fact rebuild --outdated --dry-run", "fact rebuild -s desk-lamp", "fact rebuild --failed"))
+  .action(options => {
+    const { session: target, outdated, failed, all } = options;
+    if (!target && !outdated && !failed && !all) throw new InvalidArgumentError("Choose --session, --outdated, --failed or --all.");
+    return runWorker("rebuild", { ...options, session: undefined, rebuild: { session: target, outdated, failed, all } });
+  });
 
 program.commandsGroup("Archive OMP sessions:");
 

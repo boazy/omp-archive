@@ -25,7 +25,24 @@ import { type Complete, InvalidReply, ModelId, type ModelPlan, type Selector } f
 
 export interface ModelClient {
 	complete: Complete;
+	/** Prices of every candidate in attempt order, so a budget check can assume the most expensive fallback. */
+	pricing: Pricing[];
 	close: () => void | Promise<void>;
+}
+
+/** USD per million tokens. `known` is false when the catalog has no price, which is not the same as free. */
+export interface Pricing {
+	model: ModelId;
+	known: boolean;
+	input: number;
+	output: number;
+}
+
+export function pricingOf(candidate: Pick<Candidate, "model" | "id">): Pricing {
+	const { cost, pricingStatus } = candidate.model;
+	const priced = cost.input > 0 || cost.output > 0;
+	const known = priced || pricingStatus === "free" || pricingStatus === "included";
+	return { model: candidate.id, known, input: priced ? cost.input : 0, output: priced ? cost.output : 0 };
 }
 
 /** An OMP model role name (`smol` for `@smol`). */
@@ -262,7 +279,7 @@ export async function openModelWith(plan: ModelPlan, backend: ModelBackend): Pro
 		await backend.close();
 		throw error;
 	}
-	return { complete: createComplete(candidates, backend), close: () => backend.close() };
+	return { complete: createComplete(candidates, backend), pricing: candidates.map(pricingOf), close: () => backend.close() };
 }
 
 /**

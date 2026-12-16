@@ -37,7 +37,11 @@ const DAY_MS = 86_400_000;
 export class SearchCache {
   private db: Database;
 
-  constructor(readonly path: string) {
+  constructor(readonly path: string, private readonly preview = false) {
+    if (preview) {
+      this.db = new Database(path, { readonly: true, strict: true });
+      return;
+    }
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     const mask = process.umask(0o077);
     try {
@@ -62,6 +66,11 @@ export class SearchCache {
    */
   get<T>(key: string, maxAgeDays: number, now = Date.now()): T | undefined {
     const cutoff = now - maxAgeDays * DAY_MS;
+    if (this.preview) {
+      const row = this.db.query<{ value: string }, [string, number]>(
+        "SELECT value FROM entries WHERE key=? AND used>=?").get(key, cutoff);
+      return row ? JSON.parse(row.value) as T : undefined;
+    }
     const row = this.db.query<{ value: string }, [number, string, number]>("UPDATE entries SET used=? WHERE key=? AND used>=? RETURNING value")
       .get(now, key, cutoff);
     if (row) return JSON.parse(row.value) as T;

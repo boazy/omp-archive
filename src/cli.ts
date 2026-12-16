@@ -170,6 +170,7 @@ outputOptions(dated(program.command("ask")
   .addOption(retrieval())
   .option("-D, --deep", "Evaluate every fact in scope, not only retrieved candidates")
   .option("-C, --context", "Add messages and facts around the strongest results")
+  .option("-n, --dry-run", "Preview local retrieval, eligible models and cost without sending evaluations")
   .option("--explain", "Report counts, engine, models, cache hits, tokens, cost and time")
   .option("--max-cost <usd>", "Allow up to this estimated cost for this run instead of search.maxCostUsd", money)
   .option("--no-cache", "Ignore and do not update the search cache")
@@ -177,12 +178,13 @@ outputOptions(dated(program.command("ask")
   .option("-k, --kind <kind>", "Match a fact kind; repeat for several", repeat(factKinds))
   .option("--status <status>", "Match a status; repeat for several", repeat(factStatuses)))
   .addOption(limit()))
-  .addHelpText("after", examples("ask \"Which desk lamp did I pick?\"", "ask \"Why did we drop the queue?\" -p \"$PWD\" -e judge --explain",
+  .addHelpText("after", examples("ask \"Which desk lamp did I pick?\" --dry-run", "ask \"Why did we drop the queue?\" -p \"$PWD\" -e judge --explain",
     "ask \"What did I order?\" --since 4mo --until 2mo -k user_action -D", "ask \"Which seat did I settle on?\" -R hybrid -e direct --explain"))
   .action(async (question, options) => {
     const settings = await loadSettings();
     const { cache: cachePath } = paths();
-    const cache = options.cache && settings.search.cache.enabled ? new SearchCache(cachePath) : undefined;
+    const cached = options.cache && settings.search.cache.enabled;
+    const cache = cached && (!options.dryRun || existsSync(cachePath)) ? new SearchCache(cachePath, !!options.dryRun) : undefined;
     try {
       await queryAsync("ask", options, async store => {
         const { filters } = factScope(store, options);
@@ -190,17 +192,17 @@ outputOptions(dated(program.command("ask")
         const result = await ask(store, {
           question, keywords: options.keyword ?? [], filters: scoped, engine: options.engine ?? settings.search.engine,
           retrieval: options.retrieval ?? settings.search.retrieval,
-          deep: !!options.deep, context: !!options.context, limit: shown, maxCost: options.maxCost,
+          deep: !!options.deep, context: !!options.context, limit: shown, maxCost: options.maxCost, dryRun: !!options.dryRun,
         }, settings, {
-          cache, confirm, semantic: { cache: options.cache && settings.search.cache.enabled },
-          // The OMP SDK loads only when a model engine runs, so help and local search stay fast.
-          llm: async () => (await import("./models")).openModel(settings.search.llm),
-          judge: async () => (await import("./judge")).openJudge(settings.search.judge),
+          cache, confirm, semantic: { cache: cached && !options.dryRun },
+          // Keep the SDK off the local search path. A preview uses only the offline catalog.
+          llm: async () => (await import("./models")).openModel(settings.search.llm, !!options.dryRun),
+          judge: async () => (await import("./judge")).openJudge(settings.search.judge, !!options.dryRun),
         });
-        return options.explain ? result : { ...result, explain: undefined };
+        return options.explain || options.dryRun ? result : { ...result, explain: undefined };
       });
     } finally {
-      cache?.prune(settings.search.cache.maxAgeDays, settings.search.cache.maxSizeMiB);
+      if (!options.dryRun) cache?.prune(settings.search.cache.maxAgeDays, settings.search.cache.maxSizeMiB);
       cache?.close();
     }
   });

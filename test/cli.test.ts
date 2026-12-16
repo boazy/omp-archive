@@ -140,6 +140,10 @@ test("scan and no-model archive select isolated OMP sessions without altering so
   expect(JSON.parse(box.run("context", "message:01234567@fixture-notes"))).toMatchObject({ anchors: ["01234567"], facts: [], relations: [] });
   expect(JSON.parse(box.run("context", "message:01234567@fixture-notes", "-i", "messages", "-b", "0", "-a", "0")).messages).toHaveLength(1);
   expect(() => box.run("context", "fact:1", "-b", "101")).toThrow("0 to 100");
+  expect(JSON.parse(box.run("ask", "windmill", "-n", "-j"))).toMatchObject({ engine: "direct", results: [],
+    explain: { dryRun: true, requests: 0, plan: { requests: 0, candidates: 0 } } });
+  expect(box.run("ask", "windmill", "--dry-run", "--text")).toContain("Evaluation plan");
+  expect(existsSync(join(box.home, ".cache/omp-archive/search.sqlite"))).toBe(false);
   expect(JSON.parse(box.run("ask", "Where is the windmill?"))).toMatchObject({ engine: "direct", candidates: 0, complete: true, results: [] });
   expect(JSON.parse(box.run("ask", "windmill", "-e", "direct", "--explain")).explain).toMatchObject({ engine: "direct", scopeFacts: 0 });
   expect(() => box.run("ask", "x", "-e", "nope")).toThrow("ask --help");

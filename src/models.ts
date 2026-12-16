@@ -21,17 +21,30 @@ import {
 	shouldDisableReasoning,
 	toReasoningEffort,
 } from "@oh-my-pi/pi-coding-agent/thinking/levels";
+import type { FallbackPolicy } from "./config";
 import { type Complete, InvalidReply, ModelId, type ModelPlan, type Selector } from "./domain";
 
 /**
  * Admission for each provider request, fallbacks and retries included. `admit` throws to stop before a
  * request is sent; `record` receives the cost a finished request reported (0 when the provider reports
  * none). Both name the model when the caller knows it; without one the gate assumes the costliest.
+ * `authorize`, when present, replaces `admit` for the first request to a named candidate and may ask
+ * before it spends beyond the approved limit; retries within an attempt still use `admit`.
  */
 export interface AttemptGate {
 	admit(model?: ModelId): void;
+	authorize?(model: ModelId): Promise<void>;
 	record(cost: number, model?: ModelId): void;
 }
+
+/** Admits the first request to a named candidate, through `authorize` when the gate has one. */
+export async function admitCandidate(gate: AttemptGate | undefined, model: ModelId): Promise<void> {
+	if (gate?.authorize) await gate.authorize(model);
+	else gate?.admit(model);
+}
+
+/** A plan with the spending policy for its fallbacks; `primary-only` tries only the primary's first model. */
+export type PolicyPlan = ModelPlan & { fallbackPolicy?: FallbackPolicy };
 
 /**
  * Admission for the extra requests a backend sends within one attempt, such as transient retries. The
@@ -280,7 +293,7 @@ export function createComplete(candidates: readonly Candidate[], backend: ModelB
 		for (const c of candidates) {
 			let response: AssistantMessage | undefined;
 			// Outside the attempt's failure handling: a refusal ends the completion instead of trying the next model.
-			gate?.admit(c.id);
+			await admitCandidate(gate, c.id);
 			const bill = (reply: AssistantMessage["usage"] | undefined) => {
 				gate?.record(reply?.cost?.total ?? 0, c.id);
 				if (usage && reply) {
@@ -339,11 +352,16 @@ export function createComplete(candidates: readonly Candidate[], backend: ModelB
 	};
 }
 
-/** Resolves the plan on `backend`; closes the backend when the plan cannot resolve. */
-export async function openModelWith(plan: ModelPlan, backend: ModelBackend): Promise<ModelClient> {
+/**
+ * Resolves the plan on `backend`; closes the backend when the plan cannot resolve. Under `primary-only`
+ * the client tries only the primary's first resolved model: no role fallbacks and no plan fallbacks.
+ */
+export async function openModelWith(plan: PolicyPlan, backend: ModelBackend): Promise<ModelClient> {
 	let candidates: Candidate[];
 	try {
-		candidates = resolveCandidates(plan, backend);
+		candidates = plan.fallbackPolicy === "primary-only"
+			? resolveCandidates({ model: plan.model, fallbacks: [] }, backend).slice(0, 1)
+			: resolveCandidates(plan, backend);
 	} catch (error) {
 		await backend.close();
 		throw error;
@@ -371,13 +389,16 @@ async function loadGlobalSettings(): Promise<Settings> {
 	}
 }
 
-/** OMP's global settings, credentials and model registry. Close it to release the credential store. */
-export async function openOmp(): Promise<ModelBackend & { registry: ModelRegistry }> {
+/**
+ * OMP's global settings, credentials and model registry. Close it to release the credential store.
+ * `offline` reads the catalog from cache only, with no online model discovery.
+ */
+export async function openOmp(offline = false): Promise<ModelBackend & { registry: ModelRegistry }> {
 	const settings = await loadGlobalSettings();
 	const authStorage = await discoverSessionAuthStorage(undefined, { settings });
 	try {
 		const registry = new ModelRegistry(authStorage, undefined, { settings });
-		await registry.refresh("online-if-uncached");
+		await registry.refresh(offline ? "offline" : "online-if-uncached");
 		const disabled = disabledProviderIds(settings);
 		const enabled = (models: Model<Api>[]) => models.filter(model => !disabled.has(model.provider));
 		return {
@@ -426,7 +447,10 @@ export async function openOmp(): Promise<ModelBackend & { registry: ModelRegistr
 	}
 }
 
-/** Opens a text-completion client for `plan` over OMP's global settings, model registry, and credentials. */
-export async function openModel(plan: ModelPlan): Promise<ModelClient> {
-	return openModelWith(plan, await openOmp());
+/**
+ * Opens a text-completion client for `plan` over OMP's global settings, model registry, and credentials.
+ * `offline` skips online model discovery, for plans that must not reach a provider.
+ */
+export async function openModel(plan: PolicyPlan, offline = false): Promise<ModelClient> {
+	return openModelWith(plan, await openOmp(offline));
 }

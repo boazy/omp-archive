@@ -297,10 +297,11 @@ function renderRelated({ fact, relations }: RelatedFacts, width: number) {
 function renderAsk(r: QueryResults["ask"], width: number) {
   const evaluated = r.engine === "direct" ? "ranked locally, not classified"
     : `${count(r.evaluated)} of ${plural(r.candidates, "candidate")} classified${r.complete ? "" : " (incomplete)"}`;
-  const lines = [...wrap(`${r.results.length ? plural(r.results.length, "result") : "No results"} for: ${excerpt(r.question)}`, width),
-    ...wrap(`Engine ${r.engine}${r.deep ? ", whole scope" : ""}: ${evaluated}. Scope: ${plural(r.scope, "fact")}.`, width, "  ")];
+  const lines = r.explain?.dryRun ? ["Evaluation plan · no model evaluations sent"] :
+    [...wrap(`${r.results.length ? plural(r.results.length, "result") : "No results"} for: ${excerpt(r.question)}`, width),
+      ...wrap(`Engine ${r.engine}${r.deep ? ", whole scope" : ""}: ${evaluated}. Scope: ${plural(r.scope, "fact")}.`, width, "  ")];
   const c = r.counts;
-  if (r.engine !== "direct") {
+  if (r.engine !== "direct" && !r.explain?.dryRun) {
     lines.push(...wrap(`Direct ${c.direct}, supporting ${c.supporting}, alternative ${c.alternative}, contradictory ${c.contradictory}, irrelevant ${c.irrelevant}, not classified ${c.unclassified}.`, width, "  "));
   }
   for (const row of r.results) {
@@ -312,13 +313,23 @@ function renderAsk(r: QueryResults["ask"], width: number) {
   if (r.notes.length) lines.push("", ...r.notes.flatMap(note => wrap(note, width)));
   if (r.explain) {
     const e = r.explain;
-    lines.push("", "Explain", ...fields([
+    const p = e.plan;
+    lines.push("");
+    if (!e.dryRun) lines.push("Explain");
+    lines.push(...fields([
       ["Engine", e.requestedEngine === e.engine ? e.engine : `${e.engine} (chosen by ${e.requestedEngine})`],
       ["Whole scope", e.deep === false ? "no" : e.deep],
       ["Search words", e.terms.length ? e.terms.map(inline).join(", ") : "none"],
       ["Facts in scope", count(e.scopeFacts)],
-      ...retrievalRows({ ...e.retrieval, keywordMatches: e.keywordMatches }, "facts"),
+      ...retrievalRows(e.retrieval, "facts"),
       ["Candidates", count(e.candidates)],
+      ["Semantic held back", e.semanticExcluded ? count(e.semanticExcluded) : null],
+      ["Primary model", p.primary],
+      ["Eligible fallbacks", p.fallbacks.length ? p.fallbacks.join(", ") : null],
+      ["Fallback policy", p.policy],
+      ["Planned work", p.primary ? `${plural(p.requests, "request")} for ${plural(p.candidates, "uncached candidate")}` : null],
+      ["Spending limit", p.primary ? `$${p.maxCostUsd.toFixed(4)}; ${count(p.maxUnpricedCandidates)} unpriced candidates` : null],
+      ["Approval needed", p.primary ? p.requiresApproval ? "yes" : "no" : null],
       ["Evaluated", count(e.evaluated)],
       ["Skipped by rank", count(e.skipped)],
       ["Failed or stopped", count(e.failed)],
@@ -327,7 +338,8 @@ function renderAsk(r: QueryResults["ask"], width: number) {
       ["Models", e.models.length ? e.models.map(inline).join(", ") : "none"],
       ["Tokens", `${count(e.tokens.input)} in, ${count(e.tokens.output)} out`],
       ["Reported cost", e.costUsd.reported === null ? null : `$${e.costUsd.reported.toFixed(4)}`],
-      ["Estimated cost", e.costUsd.estimated === null ? null : `$${e.costUsd.estimated.toFixed(4)}`],
+      [p.policy === "conservative" ? "Conservative cost" : "Primary estimate",
+        e.costUsd.estimated === null ? p.primary ? "unknown" : null : `$${e.costUsd.estimated.toFixed(6)}`],
       ["Cost unknown", e.costUsd.unreportedRequests ? plural(e.costUsd.unreportedRequests, "request") : null],
       ["Time", `${(e.elapsedMs / 1000).toFixed(2)} s`],
     ], "  "));

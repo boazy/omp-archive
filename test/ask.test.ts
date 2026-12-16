@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { Database } from "bun:sqlite";
 import { ask, type AskDeps, type AskRequest, type Classification, type JudgeEvaluator, questionTerms, RunBudget } from "../src/ask";
 import { SearchCache } from "../src/cache";
@@ -48,7 +49,7 @@ function fakes(options: { pricing?: Pricing[]; costPerCall?: number; approve?: b
   /** Provider attempts per judgment: earlier ones fail and bill, as a fallback chain does. */
   attempts?: number; deferBilling?: boolean;
   /** The model that answers; the first priced model by default. */
-  answeredBy?: ModelId; runBudget?: RunBudget } = {}) {
+  answeredBy?: ModelId; runBudget?: RunBudget; tryPrimary?: boolean } = {}) {
   const calls = { llm: 0, judge: 0, attempts: 0, confirms: 0, opened: [] as string[], prompts: [] as string[], maxInFlight: 0 };
   const answering = options.answeredBy ?? options.pricing?.[0]?.model ?? model;
   let inFlight = 0;
@@ -57,7 +58,8 @@ function fakes(options: { pricing?: Pricing[]; costPerCall?: number; approve?: b
   const llm: ModelClient = {
     pricing: options.pricing ?? [priced], usage, inferenceFor: () => ({}),
     async complete(_, input, decode, gate) {
-      gate?.admit(answering);
+      if (gate?.authorize) await gate.authorize(answering);
+      else gate?.admit(answering);
       calls.llm++;
       calls.prompts.push(input);
       usage.input += 100;
@@ -75,15 +77,20 @@ function fakes(options: { pricing?: Pricing[]; costPerCall?: number; approve?: b
     async classify(_, fact, gate) {
       calls.judge++;
       for (let attempt = 1; attempt <= (options.attempts ?? 1); attempt++) {
-        gate.admit();
+        if (options.tryPrimary) {
+          const first = options.pricing![0].model;
+          gate.admit(first);
+          gate.record(0, first);
+        }
+        if (gate.authorize) await gate.authorize(answering);
+        else gate.admit(answering);
         calls.attempts++;
         calls.maxInFlight = Math.max(calls.maxInFlight, ++inFlight);
         // Billing arrives only after every concurrent worker has started its own attempt: each worker
         // reaches its first await within microtasks, so waiting for the next event-loop turn lets all of them admit first.
-        if (options.deferBilling) await new Promise(resolve => setImmediate(resolve));
+        if (options.deferBilling) await nextTurn();
         inFlight--;
         usage.cost += options.costPerCall ?? 0;
-        // As OMP's judge does: admission names no model, the billed attempt does.
         gate.record(options.costPerCall ?? 0, answering);
       }
       return { class: classify(fact.content), confidence: 0.9, model: answering };
@@ -239,12 +246,106 @@ describe("cost guard", () => {
     expect(result).toMatchObject({ complete: false, evaluated: 2, failed: 99 });
   });
 
-  test("an expensive fallback is priced into the estimate, so the run needs approval", async () => {
+  test.each(["judge", "smol"] as const)("an unused expensive fallback does not block a cheap %s primary", async engine => {
     const cheap = { model, known: true, input: 0.01, output: 0.01 };
     const pricey = { model: ModelId.parse("example/large"), known: true, input: 50, output: 50 };
-    // Priced at the primary alone this run would fit the $0.10 limit.
-    await expect(ask(store, request("Which iron one?", { engine: "judge" }), noAutoDeep, fakes({ pricing: [cheap, pricey] }).deps))
-      .rejects.toThrow("Nothing was sent");
+    const q = request("Which iron one?", { engine });
+    const primary = await ask(store, q, noAutoDeep, fakes({ pricing: [cheap] }).deps);
+    const { calls, deps } = fakes({ pricing: [cheap, pricey] });
+    const result = await ask(store, q, noAutoDeep, deps);
+    expect(result.complete).toBe(true);
+    expect(result.explain.plan.primary).toBe(cheap.model);
+    expect(result.explain.costUsd.estimated).toBe(primary.explain.costUsd.estimated);
+    expect(calls.confirms).toBe(0);
+    const conservative = Settings.parse({ search: { autoDeepLimit: 0,
+      [engine === "judge" ? "judge" : "llm"]: { fallbackPolicy: "conservative" } } });
+    await expect(ask(store, q, conservative, deps)).rejects.toThrow("Worst-case");
+  });
+
+  test.each([false, true])("concurrent fallback escalation asks once before spending (approved=%s)", async approve => {
+    const first: Pricing = { model, known: true, input: 0, output: 0 };
+    const fallback: Pricing = { model: ModelId.parse("example/costly"), known: true, input: 500, output: 500 };
+    const { deps, calls } = fakes({ pricing: [first, fallback], answeredBy: fallback.model, approve, tryPrimary: true });
+    const settings = Settings.parse({ search: { maxCostUsd: 0, autoDeepLimit: 0 } });
+    const prompts: string[] = [];
+    deps.confirm = async message => { prompts.push(message); return approve; };
+    const result = await ask(store, request("iron", { engine: "judge" }), settings, deps);
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain("Fallback example/costly");
+    expect(result.complete).toBe(approve);
+    expect(calls.attempts).toBe(approve ? 100 : 0);
+    expect(result.failed).toBe(approve ? 0 : 100);
+  });
+
+  test("an early fallback cannot spend the budget for later primary judgments", async () => {
+    const primary = { ...priced, input: 1, output: 1 };
+    const fallback = { ...primary, model: ModelId.parse("example/secondary"), input: 2 };
+    const q = request("copper", { engine: "judge" });
+    const pricing = [primary, fallback];
+    const plan = await ask(store, { ...q, dryRun: true }, noAutoDeep, fakes({ pricing }).deps);
+    const settings = Settings.parse({ search: { autoDeepLimit: 0, maxCostUsd: plan.explain.costUsd.estimated, judge: { concurrency: 1 } } });
+    const { deps, calls } = fakes({ pricing });
+    const judge = await deps.judge();
+    let primaries = 0;
+    judge.classify = async (_, __, gate) => {
+      await gate.authorize!(primary.model);
+      gate.record(0, primary.model);
+      if (++primaries === 1) {
+        await gate.authorize!(fallback.model);
+        gate.record(0, fallback.model);
+      }
+      return { class: "irrelevant", confidence: 1, model: primary.model };
+    };
+    const run = await ask(store, q, settings, deps);
+    expect(primaries).toBe(14);
+    expect(calls.confirms).toBe(1);
+    expect(run).toMatchObject({ failed: 1, evaluated: 13, explain: { requests: 14 } });
+    expect(run.notes.join(" ")).toContain("Fallback example/secondary not approved");
+  });
+
+  test("a pending fallback prompt does not block concurrent primary requests", async () => {
+    const primary = { ...priced, input: 0, output: 0 };
+    const fallback = { ...priced, model: ModelId.parse("example/secondary") };
+    const settings = Settings.parse({ search: { autoDeepLimit: 0, maxCostUsd: 0, judge: { concurrency: 2 } } });
+    const { deps } = fakes({ pricing: [primary, fallback] });
+    const judge = await deps.judge();
+    const prompting = Promise.withResolvers<void>();
+    let first = true, sent = 0, sentBeforeAnswer = 0;
+    deps.confirm = async () => {
+      prompting.resolve();
+      await nextTurn();
+      sentBeforeAnswer = sent;
+      return false;
+    };
+    judge.classify = async (_, __, gate) => {
+      if (first) {
+        first = false;
+        await gate.authorize!(fallback.model);
+      } else {
+        await prompting.promise;
+        await gate.authorize!(primary.model);
+        sent++;
+        gate.record(0, primary.model);
+      }
+      return { class: "direct", confidence: 1, model: primary.model };
+    };
+    const run = await ask(store, request("copper", { engine: "judge" }), settings, deps);
+    expect(sentBeforeAnswer).toBe(13);
+    expect(run).toMatchObject({ failed: 1, evaluated: 13 });
+  });
+
+  test("a dry run plans the default judge for a small scope without requesting approval or sending facts", async () => {
+    const primary = { ...priced, input: 0.01, output: 0.01 };
+    const fallback = { ...priced, model: ModelId.parse("example/expensive"), input: 25, output: 50 };
+    const { calls, deps } = fakes({ pricing: [primary, fallback] });
+    const result = await ask(store, request("some question", {
+      filters: { project: "/big", until: 1_700_000_000_299 }, dryRun: true,
+    }), base, deps);
+    expect(result).toMatchObject({ deep: true, candidates: 300, engine: "judge", evaluated: 0, results: [],
+      explain: { dryRun: true, requests: 0, plan: { primary: model, fallbacks: [fallback.model], requests: 300, requiresApproval: false } } });
+    expect(result.explain.costUsd.estimated!).toBeLessThan(0.1);
+    expect(calls).toMatchObject({ llm: 0, judge: 0, confirms: 0 });
+    expect(renderQuery("ask", result)).toContain("Primary estimate");
   });
 
   test("16 concurrent workers with unbilled fallback attempts never commit more than the approved amount", async () => {
@@ -271,9 +372,10 @@ describe("cost guard", () => {
 
   test("an unpriced model in the chain does not switch off the USD limit, even at maxCostUsd 0", async () => {
     const zero = Settings.parse({ search: { autoDeepLimit: 0, maxCostUsd: 0 } });
-    const { calls, deps } = fakes({ pricing: [unknown, pricedFallback] });
-    await expect(ask(store, request("Which iron one?", { engine: "judge" }), zero, deps)).rejects.toThrow("Nothing was sent");
-    expect(calls.judge).toBe(0);
+    const { calls, deps } = fakes({ pricing: [unknown, pricedFallback], answeredBy: pricedFallback.model, tryPrimary: true });
+    const result = await ask(store, request("Which iron one?", { engine: "judge" }), zero, deps);
+    expect(result).toMatchObject({ complete: false, failed: 100 });
+    expect(calls.attempts).toBe(0);
     // Free models never need headroom.
     const freeRun = fakes({ pricing: [free] });
     expect((await ask(store, request("Which iron one?", { engine: "judge" }), zero, freeRun.deps)).complete).toBe(true);
@@ -282,9 +384,10 @@ describe("cost guard", () => {
 
   test("a priced model in the chain does not switch off the unpriced candidate count", async () => {
     const strict = Settings.parse({ search: { autoDeepLimit: 0, maxUnpricedCandidates: 50, maxCostUsd: 100 } });
-    const { calls, deps } = fakes({ pricing: [pricedFallback, unknown] });
-    await expect(ask(store, request("Which iron one?", { engine: "judge" }), strict, deps)).rejects.toThrow("maxUnpricedCandidates");
-    expect(calls.judge).toBe(0);
+    const { calls, deps } = fakes({ pricing: [pricedFallback, unknown], answeredBy: unknown.model, tryPrimary: true });
+    const result = await ask(store, request("Which iron one?", { engine: "judge" }), strict, deps);
+    expect(result).toMatchObject({ complete: false, evaluated: 50, failed: 50 });
+    expect(calls.attempts).toBe(50);
   });
 
   test("the unpriced count applies to every attempt, fallbacks included, and approval adds no margin", async () => {

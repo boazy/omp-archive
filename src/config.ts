@@ -11,6 +11,9 @@ const count = z.int().min(1).max(100_000);
 export const contextIncludes = ["messages", "facts", "all"] as const;
 export const engines = ["auto", "direct", "smol", "judge"] as const;
 export type Engine = (typeof engines)[number];
+export const fallbackPolicies = ["within-budget", "primary-only", "conservative"] as const;
+export type FallbackPolicy = (typeof fallbackPolicies)[number];
+const fallbackPolicy = z.enum(fallbackPolicies).default("within-budget");
 /** How candidates are found, independently of how an engine evaluates them. */
 export const retrievals = ["auto", "keyword", "semantic", "hybrid"] as const;
 export type Retrieval = (typeof retrievals)[number];
@@ -42,9 +45,10 @@ export const Settings = z.strictObject({
     maxCostUsd: z.number().min(0).max(1000).default(0.10),
     /** When a model's price is unknown, evaluating more candidates than this needs approval. */
     maxUnpricedCandidates: count.default(500),
-    llm: z.strictObject({ model: Selector.default(Selector.parse("@smol")), fallbacks: z.array(Selector).default([]) }).prefault({}),
+    llm: z.strictObject({ model: Selector.default(Selector.parse("@smol")), fallbacks: z.array(Selector).default([]), fallbackPolicy }).prefault({}),
     judge: z.strictObject({
       model: Selector.default(Selector.parse("@judge")),
+      fallbackPolicy,
       concurrency: z.int().min(1).max(64).default(16),
     }).prefault({}),
     deep: z.strictObject({ batchSize: z.int().min(1).max(1000).default(50) }).prefault({}),
@@ -142,9 +146,11 @@ const template = `# omp-archive settings. Remove the leading # to change a value
 
 # [search.llm]
 # model = "@smol"
+# fallbackPolicy = "within-budget"  # within-budget, primary-only or conservative
 
 # [search.judge]
 # model = "@judge"
+# fallbackPolicy = "within-budget"  # estimate the primary, check fallbacks as needed
 # concurrency = 16
 
 # [search.deep]

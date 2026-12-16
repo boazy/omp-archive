@@ -395,6 +395,48 @@ test.each([false, true])("smol cache follows the answering model's resolved effo
 	}
 });
 
+test("primary-only prices and tries only the primary's first model", async () => {
+	const backend = fakeBackend(
+		{ modelRoles: { smol: "anthropic/claude-haiku-4-5" }, "retry.fallbackChains": { smol: ["anthropic/claude-opus-4-8"] } },
+		[opus, haiku, flash],
+		{ send: async m => (m.id === haiku.id ? reply("", "error", "overloaded") : reply("ok")) },
+	);
+	const chain = { ...plan("@smol", "google/gemini-3.5-flash") };
+	expect((await openModelWith(chain, backend)).pricing.map((p): string => p.model))
+		.toEqual(["anthropic/claude-haiku-4-5", "anthropic/claude-opus-4-8", "google/gemini-3.5-flash"]);
+	const client = await openModelWith({ ...chain, fallbackPolicy: "primary-only" }, backend);
+	expect(client.pricing.map((p): string => p.model)).toEqual(["anthropic/claude-haiku-4-5"]);
+	await expect(client.complete("s", "i", String)).rejects.toBeInstanceOf(ModelCompletionError);
+	expect(backend.sent.map(s => s.model)).toEqual(["anthropic/claude-haiku-4-5"]);
+});
+
+test("authorize admits each candidate once in place of admit, and its refusal ends the chain", async () => {
+	const backend = fakeBackend({}, [haiku, flash], {
+		send: async (m, _request, retries) => {
+			if (m.id === flash.id) return reply("ok");
+			retries?.admit();
+			return reply("", "error", "overloaded");
+		},
+	});
+	const complete = createComplete(resolveCandidates(plan("anthropic/claude-haiku-4-5", "google/gemini-3.5-flash"), backend), backend);
+	const events: string[] = [];
+	const gate = (refuse?: string) => ({
+		admit: (model?: ModelId) => void events.push(`admit ${model}`),
+		authorize: async (model: ModelId) => {
+			events.push(`authorize ${model}`);
+			if (model === refuse) throw new BudgetStop("over budget", { limit: "cost", model, candidates: 1, required: 1, remaining: 0 });
+		},
+		record: () => {},
+	});
+	expect((await complete("s", "i", String, gate())).value).toBe("ok");
+	// The transient retry stays synchronous; each candidate's first request goes through authorize.
+	expect(events).toEqual(["authorize anthropic/claude-haiku-4-5", "admit anthropic/claude-haiku-4-5", "authorize google/gemini-3.5-flash"]);
+	events.length = 0;
+	backend.sent.length = 0;
+	await expect(complete("s", "i", String, gate("google/gemini-3.5-flash"))).rejects.toBeInstanceOf(BudgetStop);
+	expect(backend.sent.map(s => s.model)).toEqual(["anthropic/claude-haiku-4-5"]);
+});
+
 test("openModelWith closes the backend when the plan cannot resolve", async () => {
 	const backend = fakeBackend({}, []);
 	await expect(openModelWith(plan("@smol"), backend)).rejects.toThrow(ModelPlanError);

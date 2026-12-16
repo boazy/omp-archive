@@ -1,7 +1,7 @@
 import { z } from "zod";
-import { type AttemptSize, BudgetStop, Ledger, RunBudget } from "./budget";
+import { ApprovalDeclined, type AttemptSize, BudgetStop, Ledger, RunBudget } from "./budget";
 import { cacheKey, normalizeQuestion, type SearchCache } from "./cache";
-import type { Engine, Retrieval, Settings } from "./config";
+import type { Engine, FallbackPolicy, Retrieval, Settings } from "./config";
 import { InvalidReply, type ModelId } from "./domain";
 import { errorMessage } from "./errors";
 import { FactId, filler } from "./ids";
@@ -82,6 +82,10 @@ export interface AskRequest {
   deep: boolean;
   context: boolean;
   limit: number;
+  /** Benchmarks score all results, but protect each channel's top hits at the user's result limit. */
+  fusionHead?: number;
+  /** Plan local retrieval and pricing without sending any evaluations. */
+  dryRun?: boolean;
   /** Overrides search.maxCostUsd for this run; set it on the RunBudget instead when one is shared. */
   maxCost?: number;
 }
@@ -112,9 +116,22 @@ export interface AskResult {
   explain: Explain;
 }
 
+export interface EvaluationPlan {
+  primary: ModelId | null;
+  fallbacks: ModelId[];
+  policy: FallbackPolicy | null;
+  requests: number;
+  candidates: number;
+  maxCostUsd: number;
+  maxUnpricedCandidates: number;
+  requiresApproval: boolean;
+}
+
 export interface Explain {
   engine: Exclude<Engine, "auto">;
   requestedEngine: Engine;
+  dryRun: boolean;
+  plan: EvaluationPlan;
   /** Semantic-only matches held back from automatic evaluation. */
   semanticExcluded: number;
   deep: "requested" | "automatic" | false;
@@ -135,7 +152,7 @@ export interface Explain {
   costUsd: {
     /** Sum of the costs requests reported; null when none reported one. */
     reported: number | null;
-    /** Pre-run estimate at the most expensive model with a known price; null when none has one. */
+    /** Expected primary cost (or conservative estimate); null when unavailable. */
     estimated: number | null;
     /** Requests whose cost was not reported (no known price, or no usage returned); `reported` leaves them out. */
     unreportedRequests: number;
@@ -190,6 +207,63 @@ function decodeLlm(text: string, allowed: ReadonlySet<string>) {
   return Object.fromEntries(parsed.data.results.map(r => [r.id, r.class])) as Record<string, Classification>;
 }
 
+/** A fallback is priced only if it is reached. Share one approval across concurrent workers
+ * and reserve again after approval: another worker may have consumed the available balance. */
+function evaluationGates(budget: RunBudget, prices: Pricing[], sizes: AttemptSize[], ledger: Ledger,
+  policy: FallbackPolicy, confirm: AskDeps["confirm"]) {
+  if (policy !== "within-budget" || prices.length < 2) {
+    return (index: number) => budget.gate(prices, sizes[index], ledger);
+  }
+  const outstanding = new Set(sizes);
+  const asked = new Set<ModelId>();
+  let prompt: Promise<void> | undefined;
+  const dequeue = budget.reserveQueue(prices[0], sizes);
+  return (index: number) => {
+    const size = sizes[index];
+    const gate = budget.gate(prices, size, ledger);
+    let queued = true;
+    const start = () => {
+      if (queued) dequeue(size);
+      queued = false;
+    };
+    const admit = (model?: ModelId) => {
+      start();
+      gate.admit(model);
+    };
+    return {
+      admit, record: gate.record,
+      async authorize(model: ModelId) {
+        for (;;) {
+          if (!outstanding.has(size)) throw new Error("The evaluation has ended");
+          try { admit(model); return; }
+          catch (error) {
+            if (!(error instanceof BudgetStop) || model === prices[0].model) throw error;
+            // Never block an affordable request on a different worker's approval prompt.
+            if (prompt) { await prompt; continue; }
+            const fallback = prices.find(p => p.model === model);
+            if (!fallback || asked.has(model)) throw error;
+            asked.add(model);
+            const barrier = Promise.withResolvers<void>();
+            prompt = barrier.promise;
+            try {
+              await budget.approve([fallback], [...outstanding], message => confirm(
+                `Fallback ${model}. ${ledger.requests} attempts so far, $${budget.spent.toFixed(4)} spent, ` +
+                `$${Math.max(0, budget.maxCostUsd - budget.spent - budget.reserved).toFixed(4)} available. ${message}`));
+            } catch (approval) {
+              if (!(approval instanceof ApprovalDeclined)) throw approval;
+              throw new BudgetStop(`Fallback ${model} not approved. ${error.message}`, error.shortfall);
+            } finally {
+              prompt = undefined;
+              barrier.resolve();
+            }
+          }
+        }
+      },
+      release() { start(); outstanding.delete(size); gate.release(); },
+    };
+  };
+}
+
 export async function ask(store: Store, request: AskRequest, settings: Settings, deps: AskDeps): Promise<AskResult> {
   const started = performance.now();
   const config = settings.search;
@@ -227,7 +301,7 @@ export async function ask(store: Store, request: AskRequest, settings: Settings,
     retrieval = { ...retrieval, used: "keyword", reason: "Deep evaluation sends every fact in scope to the model, so semantic retrieval was not needed." };
   } else if (requested !== "keyword") {
     const options = deps.semantic ?? { cache: config.cache.enabled };
-    const channel = await semanticChannel(requested, store, settings, options,
+    const channel = await semanticChannel(requested, store, settings, request.dryRun ? { ...options, cache: false } : options,
       question, (s, v) => s.facts(v, request.filters, config.semantic.candidateLimit));
     retrieval = channel.retrieval;
     retrieval.keywordMatches = retrieval.used === "semantic" && !deep ? null : ranked.length;
@@ -243,7 +317,7 @@ export async function ask(store: Store, request: AskRequest, settings: Settings,
       const { keywordWeight, semanticWeight, rrfConstant } = config.hybrid;
       const order = retrieval.used === "semantic" ? semanticKeys
         : fuse([{ keys: ranked.map(f => f.id.value), weight: keywordWeight }, { keys: semanticKeys, weight: semanticWeight }],
-          rrfConstant, request.limit).map(f => f.key);
+          rrfConstant, request.fusionHead ?? request.limit).map(f => f.key);
       const known = new Map((everything ?? ranked).map(f => [f.id.value, f]));
       const fetched = new Map(store.factsByKey(order.filter(k => !known.has(k))).map(f => [f.id.value, f]));
       candidates = order.flatMap(k => known.get(k) ?? fetched.get(k) ?? []);
@@ -270,10 +344,7 @@ export async function ask(store: Store, request: AskRequest, settings: Settings,
     const seen = new Set(candidates.map(f => f.id.value));
     candidates = [...candidates, ...everything.filter(f => !seen.has(f.id.value))];
   }
-  const inputs = candidates.map(factInput);
-  const inputTokens = inputs.map(i => tokens(JSON.stringify(i)));
-  const allTokens = inputTokens.reduce((a, b) => a + b, 0) + tokens(llmPrompt) + tokens(question);
-  const engine = localOnly ? "direct" : deepEngine ?? chooseEngine(candidates.length, () => allTokens);
+  const engine = localOnly ? "direct" : deepEngine ?? chooseEngine(candidates.length, () => sizeOf(candidates));
 
   const evaluateCount = engine === "direct" ? 0 : deep ? candidates.length : Math.min(candidates.length, config.judgeLimit);
   const skipped = engine === "direct" ? 0 : candidates.length - evaluateCount;
@@ -281,7 +352,9 @@ export async function ask(store: Store, request: AskRequest, settings: Settings,
   const failedIds = new Set<number>();
   const explain: Explain = {
     engine, requestedEngine: request.engine, deep: request.deep ? "requested" : autoDeep ? "automatic" : false, terms,
-    semanticExcluded,
+    dryRun: !!request.dryRun, semanticExcluded,
+    plan: { primary: null, fallbacks: [], policy: null, requests: 0, candidates: 0, maxCostUsd: request.maxCost ?? config.maxCostUsd,
+      maxUnpricedCandidates: config.maxUnpricedCandidates, requiresApproval: false },
     scopeFacts: scope, keywordMatches: retrieval.keywordMatches, retrieval, candidates: candidates.length, evaluated: 0, skipped, failed: 0, cacheHits: 0,
     requests: 0, models: [], tokens: { input: 0, output: 0 }, costUsd: { reported: null, estimated: null, unreportedRequests: 0 }, elapsedMs: 0,
   };
@@ -290,7 +363,19 @@ export async function ask(store: Store, request: AskRequest, settings: Settings,
 
   if (engine !== "direct" && evaluateCount) {
     const runBudget = deps.runBudget ?? new RunBudget(config, request.maxCost);
+    const policy = engine === "smol" ? config.llm.fallbackPolicy : config.judge.fallbackPolicy;
+    const inputs = candidates.slice(0, evaluateCount).map(factInput);
+    const inputTokens = inputs.map(i => tokens(JSON.stringify(i)));
+    const allTokens = inputTokens.reduce((a, b) => a + b, 0) + tokens(llmPrompt) + tokens(question);
     const ledger = new Ledger();
+    const plan = async (pricing: Pricing[], attempts: AttemptSize[]) => {
+      const preview = runBudget.preview(pricing, attempts, policy);
+      explain.plan = { primary: pricing[0]?.model ?? null, fallbacks: pricing.slice(1).map(p => p.model), policy,
+        requests: attempts.length, candidates: preview.candidates, maxCostUsd: runBudget.maxCostUsd,
+        maxUnpricedCandidates: runBudget.maxUnpricedCandidates, requiresApproval: preview.overCost || preview.overCount };
+      explain.costUsd.estimated = preview.usd ?? null;
+      if (!request.dryRun && explain.plan.requiresApproval) await runBudget.approve(pricing, attempts, deps.confirm, policy);
+    };
     // A hit counts only for a model this run's chain may use, and is credited to the model that answered.
     const cached = <T>(chain: readonly Pricing[], keyOf: (model: ModelId) => string) => {
       if (!deps.cache) return undefined;
@@ -337,9 +422,12 @@ export async function ask(store: Store, request: AskRequest, settings: Settings,
           answeredBy(hit.model);
           for (const i of batch) classes.set(candidates[i].id.value, { class: hit.value[inputs[i].id] ?? "irrelevant", confidence: null });
         }
-        explain.costUsd.estimated = await runBudget.approve(llm.pricing, uncached.map(w => w.size), deps.confirm) ?? null;
-        for (const w of uncached) {
-          const gate = runBudget.gate(llm.pricing, w.size, ledger);
+        const sizes = uncached.map(w => w.size);
+        await plan(llm.pricing, sizes);
+        const gateFor = !request.dryRun && evaluationGates(runBudget, llm.pricing, sizes, ledger, policy, deps.confirm);
+        for (let index = 0; gateFor && index < uncached.length; index++) {
+          const w = uncached[index];
+          const gate = gateFor(index);
           try {
             const allowed = new Set(w.batch.map(i => inputs[i].id));
             const { value, model } = await llm.complete(llmPrompt, w.input, text => decodeLlm(text, allowed), gate);
@@ -347,7 +435,7 @@ export async function ask(store: Store, request: AskRequest, settings: Settings,
             deps.cache?.put(keyOf(w.input, model), value);
             for (const i of w.batch) classes.set(candidates[i].id.value, { class: value[inputs[i].id] ?? "irrelevant", confidence: null });
           } catch (error) {
-            if (!(error instanceof BudgetStop)) notes.push(`A group of ${w.batch.length} candidates could not be evaluated: ${errorMessage(error).split("\n")[0]}`);
+            if (notes.length < 5) notes.push(`A group of ${w.batch.length} candidates could not be evaluated: ${errorMessage(error).split("\n")[0]}`);
             for (const i of w.batch) failedIds.add(candidates[i].id.value);
           } finally {
             gate.release();
@@ -371,13 +459,15 @@ export async function ask(store: Store, request: AskRequest, settings: Settings,
         });
         const perJudgment = tokens(question) + 150;
         const sizeOf = (i: number): AttemptSize => ({ input: inputTokens[i] + perJudgment, output: 5, candidates: 1 });
-        explain.costUsd.estimated = await runBudget.approve(judge.pricing, uncached.map(sizeOf), deps.confirm) ?? null;
+        const sizes = uncached.map(sizeOf);
+        await plan(judge.pricing, sizes);
+        const gateFor = !request.dryRun && evaluationGates(runBudget, judge.pricing, sizes, ledger, policy, deps.confirm);
         let next = 0;
         const worker = async () => {
-          while (next < uncached.length) {
-            const i = uncached[next++];
-            // Each attempt, fallbacks included, reserves its cost before it starts.
-            const gate = runBudget.gate(judge.pricing, sizeOf(i), ledger);
+          while (gateFor && next < uncached.length) {
+            const index = next++;
+            const i = uncached[index];
+            const gate = gateFor(index);
             try {
               const answer = await judge.classify(question, inputs[i], gate);
               if (!classifications.includes(answer.class)) throw new InvalidReply("Judgment returned an unknown class");
@@ -387,13 +477,13 @@ export async function ask(store: Store, request: AskRequest, settings: Settings,
               classes.set(candidates[i].id.value, value);
             } catch (error) {
               failedIds.add(candidates[i].id.value);
-              if (!(error instanceof BudgetStop) && notes.length < 5) notes.push(`A judgment failed: ${errorMessage(error).split("\n")[0]}`);
+              if (notes.length < 5) notes.push(`A judgment failed: ${errorMessage(error).split("\n")[0]}`);
             } finally {
               gate.release();
             }
           }
         };
-        await Promise.all(Array.from({ length: Math.min(settings.search.judge.concurrency, uncached.length) }, worker));
+        if (!request.dryRun) await Promise.all(Array.from({ length: Math.min(settings.search.judge.concurrency, uncached.length) }, worker));
         explain.tokens = { input: judge.usage.input, output: judge.usage.output };
       } finally {
         await judge.close();
@@ -418,7 +508,7 @@ export async function ask(store: Store, request: AskRequest, settings: Settings,
     return { fact, class: c?.class ?? null, confidence: c?.confidence ?? null, match, rank };
   });
   // Unevaluated candidates stay visible after the evaluated ones; irrelevant facts are only counted.
-  const results = rows.filter(r => r.class !== "irrelevant")
+  const results = request.dryRun ? [] : rows.filter(r => r.class !== "irrelevant")
     .sort((a, b) => order[a.class ?? "unclassified"] - order[b.class ?? "unclassified"] || a.rank - b.rank)
     .slice(0, request.limit).map(({ rank: _, ...r }) => r);
   if (!candidates.length) {
@@ -428,7 +518,7 @@ export async function ask(store: Store, request: AskRequest, settings: Settings,
   }
   const result: AskResult = {
     question, engine, deep, scope, candidates: candidates.length, evaluated: classes.size, skipped, failed: failedIds.size,
-    complete: engine === "direct" ? skipped === 0 : classes.size === candidates.length,
+    complete: !request.dryRun && (engine === "direct" ? skipped === 0 : classes.size === candidates.length),
     counts, results, relations: store.relationsOf(results.map(r => r.fact.id)), notes, explain,
   };
   if (request.context) {

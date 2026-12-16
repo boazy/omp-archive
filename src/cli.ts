@@ -5,8 +5,9 @@ import { ask } from "./ask";
 import { createInterface } from "node:readline/promises";
 import { type CacheStats, clearCache, SearchCache } from "./cache";
 import { contextIncludes, editSettings, engines, loadSettings, paths } from "./config";
+import { BenchmarkArchive, checkReferences, loadBenchmark, runBenchmark } from "./benchmark";
 import { dateRange, parseDay } from "./dates";
-import { renderQuery, type QueryCommand, type QueryResults } from "./display";
+import { renderBenchmark, renderQuery, type QueryCommand, type QueryResults } from "./display";
 import { factKinds, factStatuses } from "./extract";
 import { concepts } from "./query";
 import { EntryId, type Message, SessionId } from "./domain";
@@ -453,6 +454,53 @@ cache.command("clear")
   .description("Delete the cache file. The archive is not touched; later searches only run slower until the cache refills.")
   .addHelpText("after", examples("cache clear"))
   .action(() => console.log(clearCache(paths().cache) ? "Search cache deleted." : "The search cache is already empty."));
+
+const benchmark = group(program, "benchmark", "Measure search quality with a benchmark file",
+  "Run labeled questions from an explicit TOML file. A file either embeds a synthetic archive or names an existing archive, which is read through a temporary copy and never changed. Reports name cases by ID only.",
+  "benchmark validate benchmarks/public.toml", "benchmark run benchmarks/public.toml");
+
+benchmark.command("validate")
+  .summary("Check a benchmark file and its references")
+  .description("Parse the file and resolve every fact and message reference against its archive. A failed check returns a nonzero exit code.")
+  .argument("<file>", "Benchmark TOML file", nonempty)
+  .addHelpText("after", examples("benchmark validate benchmarks/public.toml"))
+  .action(async file => {
+    const bench = await loadBenchmark(file);
+    const archive = await BenchmarkArchive.open(bench, file);
+    try {
+      const problems = checkReferences(bench, archive.store);
+      if (problems.length) throw new Error(`${file} has unresolved references:\n${problems.join("\n")}`);
+      console.log(`${file} is valid: ${bench.cases.length} cases${bench.sessions.length ? `, ${bench.sessions.length} sessions` : ""}${bench.scales.length ? `, ${bench.scales.length} scales` : ""}.`);
+    } finally {
+      archive.close();
+    }
+  });
+
+outputOptions(benchmark.command("run")
+  .summary("Run a benchmark and report retrieval metrics")
+  .description("Run every case and report recall@10, precision@10, mean reciprocal rank, supporting evidence, false positives, unanswerable cases, latency, tokens, cost and cache hits. The direct engine (the default unless the file sets one) never calls a model. Other engines send the benchmark's facts to the configured models and follow the same cost limits as ask. With the cache on, model engines run each case cold and then warm on a temporary cache.")
+  .argument("<file>", "Benchmark TOML file", nonempty)
+  .addOption(new Option("-e, --engine <engine>", "Engine for every case").choices(engines))
+  .option("--no-cache", "Run each case once without a cache"))
+  .addHelpText("after", examples("benchmark run benchmarks/public.toml", "benchmark run my-cases.toml -e judge --no-cache"))
+  .action(async (file, options) => {
+    const bench = await loadBenchmark(file);
+    const settings = await loadSettings();
+    const text = isText(options);
+    const report = await runBenchmark(bench, file, {
+      engine: options.engine, cache: options.cache,
+      progress: text && process.stderr.isTTY ? line => process.stderr.write(`\r\x1b[2K${line}`) : undefined,
+      deps: {
+        confirm,
+        // The OMP SDK loads only for model engines.
+        llm: async () => (await import("./models")).openModel(settings.search.llm),
+        judge: async () => (await import("./judge")).openJudge(settings.search.judge),
+      },
+    });
+    if (text && process.stderr.isTTY) process.stderr.write("\r\x1b[2K");
+    console.log(text ? renderBenchmark(report) : JSON.stringify(report, null, 2));
+    if (report.cases.some(c => c.error)) process.exitCode = 1;
+  });
 
 const job = group(program, "job", "Schedule daily maintenance",
   `Schedule '${NAME} maintenance run' for your user account. Install the job first, then enable it when you are ready. Times are local.`,

@@ -1,4 +1,5 @@
 import type { AskResult } from "./ask";
+import type { BenchmarkReport } from "./benchmark";
 import type { Settings } from "./config";
 import type { EntryId, SessionId } from "./domain";
 import type { ArchivedMessage, ContextView, Coverage, FactDetail, FactRecord, RelatedFacts, SearchHit, SessionListing, SessionView,
@@ -315,6 +316,30 @@ function renderAsk(r: QueryResults["ask"], width: number) {
   for (const view of r.context ?? []) lines.push("", ...renderContext(view, width));
   if (r.results.length) lines.push("", ...hint("Read a result in context:", "ompa context fact:ID", width));
   return lines;
+}
+
+// benchmark
+
+export function renderBenchmark(report: BenchmarkReport) {
+  const pct = (value: number | null) => value === null ? "n/a" : `${Math.round(value * 100)}%`;
+  const header = ["Scale", "Pass", "Cases", "Errors", "Recall@10", "Prec@10", "MRR", "Evidence", "False+", "Unanswerable", "Latency", "Tokens in/out", "Cost", "Cache"];
+  const rows = report.summary.map(s => [s.scale ?? "-", s.pass, String(s.cases), String(s.errors), pct(s.recallAt10), pct(s.precisionAt10),
+    s.mrr.toFixed(2), pct(s.evidence), String(s.falsePositives), pct(s.unanswerableCorrect), `${Math.round(s.latencyMs)} ms`,
+    `${count(s.tokens.input)}/${count(s.tokens.output)}`, s.costUsd === null ? "unknown" : `$${s.costUsd.toFixed(4)}`, String(s.cacheHits)]);
+  const widths = header.map((h, i) => Math.max(h.length, ...rows.map(r => r[i].length)));
+  const line = (cells: string[]) => cells.map((cell, i) => cell.padEnd(widths[i])).join("  ").trimEnd();
+  const lines = [`Benchmark ${inline(report.name)}, engine ${report.engine}`, "", line(header), ...rows.map(line)];
+  const misses = report.cases.filter(c => c.error || (c.recallAt10 !== null && c.recallAt10 < 1) || c.falsePositives || c.unanswerableCorrect === false);
+  if (misses.length) {
+    lines.push("", "Cases to inspect");
+    for (const c of misses) {
+      const notes = [c.error && `error: ${c.error}`, c.recallAt10 !== null && c.recallAt10 < 1 && `recall ${pct(c.recallAt10)}`,
+        c.falsePositives && `${c.falsePositives} false positive${c.falsePositives === 1 ? "" : "s"}`,
+        c.unanswerableCorrect === false && "answered an unanswerable case"].filter(Boolean).join(", ");
+      lines.push(`  ${inline(c.id)}${c.scale ? ` [${inline(c.scale)}]` : ""} (${c.pass}): ${notes}`);
+    }
+  }
+  return lines.join("\n");
 }
 
 // context and coverage

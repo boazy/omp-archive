@@ -1,0 +1,539 @@
+# Public synthetic benchmark for ompa search.
+#
+# Everything here is invented for testing: the people, products, projects and conversations do not
+# describe anyone's real archive. Run it with:
+#
+#   ompa benchmark validate benchmarks/public.toml
+#   ompa benchmark run benchmarks/public.toml              # local ranking only, no model
+#   ompa benchmark run benchmarks/public.toml -e smol      # sends these synthetic facts to @smol
+#
+# Fact references are SESSION-SLUG/FACT-SLUG. Message references are ENTRY@SESSION-SLUG.
+
+name = "public-synthetic"
+description = "Choices, purchases, alternatives, reversals, branches, dates, projects and unanswerable questions."
+engine = "direct"
+limit = 10
+
+# Distractors share words with the questions, so candidate counts cross the engine limits.
+[[scales]]
+name = "base"
+distractors = 0
+
+[[scales]]
+name = "120-distractors"
+distractors = 120
+words = ["desk", "grinder", "light", "backup"]
+
+[[scales]]
+name = "600-distractors"
+distractors = 600
+words = ["desk", "grinder", "light", "backup", "plant", "monitor"]
+
+# --- Standing desk: two options, an indirect choice and a purchase ------------------------------
+
+[[sessions]]
+id = "bench-desk"
+slug = "standing-desk"
+title = "DESK: Standing desk for the study"
+project = "/home/sam"
+
+[[sessions.messages]]
+id = "desk-1"
+role = "user"
+at = "2026-02-10T09:00:00"
+text = "I need a standing desk for the study, about 140 cm wide. What would you suggest?"
+
+[[sessions.messages]]
+id = "desk-2"
+parent = "desk-1"
+role = "assistant"
+at = "2026-02-10T09:02:00"
+text = "Two good fits: the Oakline 140 with a single motor, which is cheaper, or the Brightrise Duo with two motors, which is quieter and lifts more."
+
+[[sessions.messages]]
+id = "desk-3"
+parent = "desk-2"
+role = "user"
+at = "2026-02-10T09:10:00"
+text = "The second one, please. I don't want the noise."
+
+[[sessions.messages]]
+id = "desk-4"
+parent = "desk-3"
+role = "user"
+at = "2026-02-12T18:30:00"
+text = "Ordered it today, delivery next week."
+
+[[sessions.facts]]
+slug = "oakline-option"
+kind = "recommendation"
+status = "rejected"
+subject = "Standing desk"
+content = "The Oakline 140 single-motor desk is the cheaper option."
+sources = ["desk-2"]
+
+[[sessions.facts]]
+slug = "brightrise-option"
+kind = "recommendation"
+status = "proposed"
+subject = "Standing desk"
+content = "The Brightrise Duo dual-motor desk is quieter and lifts more."
+sources = ["desk-2"]
+
+[[sessions.facts]]
+slug = "desk-choice"
+kind = "user_choice"
+subject = "Standing desk"
+content = "The user chose the Brightrise Duo dual-motor desk over the Oakline 140."
+reason = "It is quieter."
+sources = ["desk-2", "desk-3"]
+
+[[sessions.facts]]
+slug = "desk-order"
+kind = "user_action"
+subject = "Standing desk purchase"
+content = "The user ordered the Brightrise Duo desk."
+sources = ["desk-4"]
+
+[[sessions.relations]]
+from = "desk-choice"
+type = "accepts"
+to = "brightrise-option"
+
+[[sessions.relations]]
+from = "desk-choice"
+type = "rejects"
+to = "oakline-option"
+
+[[sessions.relations]]
+from = "desk-order"
+type = "implements"
+to = "desk-choice"
+
+# --- Monitor mount: one branch explores a stand, the other settles on an arm -------------------
+
+[[sessions]]
+id = "bench-arm"
+slug = "monitor-mount"
+title = "Monitor mount"
+project = "/home/sam"
+
+[[sessions.messages]]
+id = "arm-1"
+role = "user"
+at = "2026-02-20T10:00:00"
+text = "How should I mount my 27 inch monitor?"
+
+[[sessions.messages]]
+id = "arm-2"
+parent = "arm-1"
+role = "assistant"
+at = "2026-02-20T10:01:00"
+text = "A gas-spring arm clamped to the desk frees the most space."
+
+[[sessions.messages]]
+id = "arm-3a"
+parent = "arm-2"
+role = "user"
+at = "2026-02-20T10:05:00"
+text = "What about a clamp-free weighted stand instead?"
+
+[[sessions.messages]]
+id = "arm-4a"
+parent = "arm-3a"
+role = "assistant"
+at = "2026-02-20T10:06:00"
+text = "A weighted stand works without clamping but takes more desk depth."
+
+[[sessions.messages]]
+id = "arm-3b"
+parent = "arm-2"
+role = "user"
+at = "2026-02-20T10:20:00"
+text = "Let's go with the gas-spring arm."
+
+[[sessions.facts]]
+slug = "stand-explored"
+kind = "finding"
+status = "proposed"
+subject = "Monitor stand"
+content = "A clamp-free weighted monitor stand takes more desk depth."
+sources = ["arm-4a"]
+
+[[sessions.facts]]
+slug = "arm-choice"
+kind = "user_choice"
+subject = "Monitor mount"
+content = "The user chose a gas-spring monitor arm clamped to the desk."
+sources = ["arm-2", "arm-3b"]
+
+# --- Coffee grinder: a first choice, later returned and replaced (two sessions) ----------------
+
+[[sessions]]
+id = "bench-grinder-1"
+slug = "coffee-grinder"
+title = "Coffee grinder"
+project = "/home/sam"
+
+[[sessions.messages]]
+id = "grind-1"
+role = "user"
+at = "2026-03-05T08:00:00"
+text = "Which burr grinder should I buy for pour-over?"
+
+[[sessions.messages]]
+id = "grind-2"
+parent = "grind-1"
+role = "assistant"
+at = "2026-03-05T08:02:00"
+text = "The Burrmill 40 flat-burr grinder is a solid choice for pour-over."
+
+[[sessions.messages]]
+id = "grind-3"
+parent = "grind-2"
+role = "user"
+at = "2026-03-05T08:10:00"
+text = "Bought the Burrmill 40."
+
+[[sessions.facts]]
+slug = "burrmill-buy"
+kind = "user_action"
+status = "superseded"
+subject = "Coffee grinder"
+content = "The user bought the Burrmill 40 flat-burr grinder."
+sources = ["grind-3"]
+
+[[sessions]]
+id = "bench-grinder-2"
+slug = "grinder-return"
+title = "Grinder return"
+project = "/home/sam"
+
+[[sessions.messages]]
+id = "ret-1"
+role = "user"
+at = "2026-06-02T19:00:00"
+text = "The Burrmill retains too much coffee between doses. I returned it. What should replace it?"
+
+[[sessions.messages]]
+id = "ret-2"
+parent = "ret-1"
+role = "assistant"
+at = "2026-06-02T19:03:00"
+text = "The Conical C2 has low retention and a single-dose hopper."
+
+[[sessions.messages]]
+id = "ret-3"
+parent = "ret-2"
+role = "user"
+at = "2026-06-02T19:15:00"
+text = "Ordered the Conical C2."
+
+[[sessions.facts]]
+slug = "burrmill-return"
+kind = "user_action"
+subject = "Coffee grinder return"
+content = "The user returned the Burrmill 40 grinder."
+reason = "It retained too much coffee between doses."
+sources = ["ret-1"]
+
+[[sessions.facts]]
+slug = "conical-buy"
+kind = "user_action"
+subject = "Coffee grinder"
+content = "The user ordered the Conical C2 low-retention grinder to replace the Burrmill 40."
+sources = ["ret-3"]
+
+[[sessions.relations]]
+from = "conical-buy"
+type = "based_on"
+to = "burrmill-return"
+
+# --- Bike lights: an assistant decision with a user constraint ---------------------------------
+
+[[sessions]]
+id = "bench-lights"
+slug = "bike-lights"
+title = "Commuter bike lights"
+project = "/home/sam"
+
+[[sessions.messages]]
+id = "light-1"
+role = "user"
+at = "2026-04-01T07:30:00"
+text = "My commute is unlit. The light must charge over USB-C."
+
+[[sessions.messages]]
+id = "light-2"
+parent = "light-1"
+role = "assistant"
+at = "2026-04-01T07:32:00"
+text = "Then we'll use an 800-lumen front light with USB-C charging and a 100-lumen rear light."
+
+[[sessions.facts]]
+slug = "usb-c-constraint"
+kind = "constraint"
+subject = "Bike light charging"
+content = "The bike light must charge over USB-C."
+sources = ["light-1"]
+
+[[sessions.facts]]
+slug = "lights-decision"
+kind = "decision"
+subject = "Bike lights"
+content = "Use an 800-lumen USB-C front light and a 100-lumen rear light."
+sources = ["light-2"]
+
+# --- House plants: a preference and a finding, asked with different words ----------------------
+
+[[sessions]]
+id = "bench-plants"
+slug = "house-plants"
+title = "Plants for the north room"
+project = "/home/sam"
+
+[[sessions.messages]]
+id = "plant-1"
+role = "user"
+at = "2026-04-15T12:00:00"
+text = "The north-facing room barely gets sun. I prefer plants that need little light and little care."
+
+[[sessions.messages]]
+id = "plant-2"
+parent = "plant-1"
+role = "assistant"
+at = "2026-04-15T12:02:00"
+text = "A snake plant and a ZZ plant both tolerate low light and rare watering."
+
+[[sessions.messages]]
+id = "plant-3"
+parent = "plant-2"
+role = "user"
+at = "2026-05-30T12:00:00"
+text = "Update: the snake plant is thriving by the north window."
+
+[[sessions.facts]]
+slug = "low-light-preference"
+kind = "preference"
+subject = "House plants"
+content = "The user prefers low-light, low-care plants for the north-facing room."
+sources = ["plant-1"]
+
+[[sessions.facts]]
+slug = "snake-plant-thrives"
+kind = "finding"
+subject = "Snake plant"
+content = "The snake plant thrives by the north window."
+sources = ["plant-3"]
+
+# --- Backups in two projects ------------------------------------------------------------------
+
+[[sessions]]
+id = "bench-photo-backup"
+slug = "photo-backup"
+title = "Photo tool backups"
+project = "/home/sam/code/photo-tool"
+
+[[sessions.messages]]
+id = "pb-1"
+role = "user"
+at = "2026-04-20T21:00:00"
+text = "How should the photo library be backed up?"
+
+[[sessions.messages]]
+id = "pb-2"
+parent = "pb-1"
+role = "assistant"
+at = "2026-04-20T21:05:00"
+text = "We will back up the library nightly to the NAS with restic and keep 30 daily snapshots."
+
+[[sessions.facts]]
+slug = "photo-backup-decision"
+kind = "decision"
+subject = "Photo backup"
+content = "Back up the photo library nightly to the NAS with restic, keeping 30 daily snapshots."
+sources = ["pb-2"]
+
+[[sessions]]
+id = "bench-notes-backup"
+slug = "notes-backup"
+title = "Notes app backups"
+project = "/home/sam/code/notes-app"
+
+[[sessions.messages]]
+id = "nb-1"
+role = "user"
+at = "2026-04-22T21:00:00"
+text = "Backups for the notes database?"
+
+[[sessions.messages]]
+id = "nb-2"
+parent = "nb-1"
+role = "assistant"
+at = "2026-04-22T21:03:00"
+text = "We will export the notes database weekly to cloud storage."
+
+[[sessions.facts]]
+slug = "notes-backup-decision"
+kind = "decision"
+subject = "Notes backup"
+content = "Export the notes database weekly to cloud storage."
+sources = ["nb-2"]
+
+# --- An office chair that was only discussed ---------------------------------------------------
+
+[[sessions]]
+id = "bench-chair"
+slug = "office-chair"
+title = "Office chair ideas"
+project = "/home/sam"
+
+[[sessions.messages]]
+id = "chair-1"
+role = "user"
+at = "2026-02-25T16:00:00"
+text = "Any office chair worth looking at for long days?"
+
+[[sessions.messages]]
+id = "chair-2"
+parent = "chair-1"
+role = "assistant"
+at = "2026-02-25T16:02:00"
+text = "The Meridian mesh chair has adjustable lumbar support."
+
+[[sessions.facts]]
+slug = "chair-recommendation"
+kind = "recommendation"
+status = "proposed"
+subject = "Office chair"
+content = "The Meridian mesh office chair has adjustable lumbar support."
+sources = ["chair-2"]
+
+# --- Cases ------------------------------------------------------------------------------------
+
+[[cases]]
+id = "direct-desk-choice"
+question = "Which standing desk did I choose?"
+relevant = ["standing-desk/desk-choice", "standing-desk/desk-order"]
+direct = ["standing-desk/desk-choice"]
+negatives = ["standing-desk/oakline-option"]
+sources = ["desk-3@standing-desk"]
+tags = ["direct", "alternatives"]
+
+[[cases]]
+id = "indirect-desk-purchase"
+question = "Did I actually buy the quieter desk?"
+keywords = ["ordered,bought,purchase"]
+relevant = ["standing-desk/desk-order", "standing-desk/desk-choice"]
+direct = ["standing-desk/desk-order"]
+negatives = ["standing-desk/oakline-option", "standing-desk/brightrise-option"]
+sources = ["desk-4@standing-desk"]
+tags = ["indirect"]
+
+[[cases]]
+id = "rejected-desk-reason"
+question = "Why didn't I get the Oakline desk?"
+relevant = ["standing-desk/desk-choice", "standing-desk/oakline-option"]
+direct = ["standing-desk/desk-choice"]
+tags = ["alternatives"]
+
+[[cases]]
+id = "branch-monitor-mount"
+question = "How did I end up mounting the monitor?"
+keywords = ["arm,stand,mount"]
+relevant = ["monitor-mount/arm-choice"]
+direct = ["monitor-mount/arm-choice"]
+negatives = ["monitor-mount/stand-explored"]
+sources = ["arm-3b@monitor-mount"]
+tags = ["branches"]
+
+[[cases]]
+id = "current-grinder"
+question = "Which coffee grinder do I use now?"
+keywords = ["ordered,bought,replace"]
+relevant = ["grinder-return/conical-buy", "grinder-return/burrmill-return"]
+direct = ["grinder-return/conical-buy"]
+negatives = ["coffee-grinder/burrmill-buy"]
+sources = ["ret-3@grinder-return"]
+tags = ["contradictions", "cross-session"]
+
+[[cases]]
+id = "grinder-return-reason"
+question = "Why did I return my first grinder?"
+relevant = ["grinder-return/burrmill-return"]
+direct = ["grinder-return/burrmill-return"]
+sources = ["ret-1@grinder-return"]
+tags = ["cross-session"]
+
+[[cases]]
+id = "bike-light-decision"
+question = "What lights did we pick for the bike commute?"
+relevant = ["bike-lights/lights-decision", "bike-lights/usb-c-constraint"]
+direct = ["bike-lights/lights-decision"]
+sources = ["light-2@bike-lights"]
+tags = ["direct"]
+
+[[cases]]
+id = "vocabulary-greenery"
+question = "What greenery suits my dim room?"
+keywords = ["plant,plants", "low-light,north"]
+relevant = ["house-plants/low-light-preference", "house-plants/snake-plant-thrives"]
+direct = ["house-plants/snake-plant-thrives"]
+tags = ["indirect"]
+
+[[cases]]
+id = "project-photo-backup"
+question = "How are backups done?"
+project = "/home/sam/code/photo-tool"
+relevant = ["photo-backup/photo-backup-decision"]
+direct = ["photo-backup/photo-backup-decision"]
+sources = ["pb-2@photo-backup"]
+tags = ["filters"]
+
+[[cases]]
+id = "both-backups"
+question = "How are backups done?"
+relevant = ["photo-backup/photo-backup-decision", "notes-backup/notes-backup-decision"]
+direct = ["photo-backup/photo-backup-decision", "notes-backup/notes-backup-decision"]
+tags = ["cross-session"]
+
+[[cases]]
+id = "february-orders"
+question = "What did I order?"
+since = "2026-02-01"
+until = "2026-02-28"
+kinds = ["user_action"]
+relevant = ["standing-desk/desk-order"]
+direct = ["standing-desk/desk-order"]
+negatives = ["grinder-return/conical-buy", "coffee-grinder/burrmill-buy"]
+tags = ["dates"]
+
+[[cases]]
+id = "june-orders"
+question = "What did I order?"
+since = "2026-06-01"
+until = "2026-06-30"
+relevant = ["grinder-return/conical-buy"]
+direct = ["grinder-return/conical-buy"]
+negatives = ["standing-desk/desk-order"]
+tags = ["dates"]
+
+[[cases]]
+id = "chair-not-bought"
+question = "Which office chair did I buy?"
+negatives = ["office-chair/chair-recommendation", "standing-desk/desk-order"]
+answerable = false
+tags = ["missing", "distractors"]
+
+[[cases]]
+id = "missing-desk-mat"
+question = "Which standing desk mat did I buy?"
+negatives = ["standing-desk/desk-order", "standing-desk/desk-choice"]
+answerable = false
+tags = ["missing", "distractors"]
+
+[[cases]]
+id = "missing-car"
+question = "Which car did I lease?"
+answerable = false
+tags = ["missing"]

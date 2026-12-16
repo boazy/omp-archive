@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Match } from "../src/ask";
@@ -96,6 +96,38 @@ test("status, dry run, sync, semantic and hybrid search, verify, prune and clear
   expect(json<Ask>("ask", "Which seat was bought?", "-e", "direct", "-R", "semantic", "-k", "finding").results.map(r => r.fact.subject)).toEqual(["Backups"]);
   expect(ok("ask", "Which seat was bought?", "-e", "direct", "-R", "hybrid", "--explain", "--text")).toContain("Retrieval");
 
+  // A worker crash after opening the index falls back only for automatic retrieval.
+  for (const command of [["fact", "search"], ["session", "search"], ["ask", "-e", "direct"]]) {
+    const terms = command[0] === "ask" ? ["CRASH-WORKER armchair"] : ["CRASH-WORKER", "armchair", "--any"];
+    const automatic = json<{ results: unknown[]; retrieval?: RetrievalExplain; explain?: { retrieval: RetrievalExplain } }>(
+      ...command, ...terms, "--explain", "--no-cache");
+    const explanation = automatic.retrieval ?? automatic.explain!.retrieval;
+    expect(explanation.used).toBe("keyword");
+    expect(explanation.reason).toContain("stopped unexpectedly");
+    expect(automatic.results).toHaveLength(1);
+    for (const mode of ["semantic", "hybrid"]) expect(run(...command, ...terms, "-R", mode).code).toBe(1);
+  }
+  writeFileSync(config, enabled.replace("0.0", "0.99"));
+  for (const engine of ["direct", "auto"]) {
+    const miss = json<Ask>("ask", "unrelated", "-R", "semantic", "-e", engine, "--explain");
+    expect(miss.explain.retrieval.semanticCandidates).toBe(0);
+    expect(miss.results).toEqual([]);
+  }
+  expect(json<Ask>("ask", "unrelated", "-R", "semantic", "-e", "direct", "-D").results).toHaveLength(2);
+  writeFileSync(config, enabled);
+
+  const catalog = join(home, "cache/omp-archive/embeddings/index.sqlite");
+  renameSync(catalog, `${catalog}.saved`);
+  try {
+    writeFileSync(catalog, "broken catalog".repeat(100));
+    const fallback = json<Explained>("fact", "search", "armchair", "--explain");
+    expect(fallback.retrieval.used).toBe("keyword");
+    expect(fallback.results[0].subject).toBe("Study armchair");
+    expect(run("fact", "search", "armchair", "-R", "hybrid").code).toBe(1);
+    expect(run("embedding", "verify").code).toBe(1);
+  } finally {
+    renameSync(`${catalog}.saved`, catalog);
+  }
   expect(ok("embedding", "verify")).toContain("intact");
   env.OMPA_TEST_FAIL_TEXT = "Nightly backups";
   try {

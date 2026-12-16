@@ -7,7 +7,7 @@ import { errorMessage } from "./errors";
 import { FactId, filler } from "./ids";
 import type { AttemptGate, ModelClient, Pricing, Usage } from "./models";
 import { concepts } from "./query";
-import { blankExplain, describeSemantic, fuse, openRetrieval, type RetrievalExplain, type SemanticOptions } from "./semantic";
+import { blankExplain, fuse, semanticChannel, type RetrievalExplain, type SemanticOptions } from "./semantic";
 import type { ContextView, FactFilters, FactRecord, Store } from "./store";
 
 export { type AttemptSize, BudgetStop, Ledger, RunBudget } from "./budget";
@@ -115,10 +115,12 @@ export interface AskResult {
 export interface Explain {
   engine: Exclude<Engine, "auto">;
   requestedEngine: Engine;
+  /** Semantic-only matches held back from automatic evaluation. */
+  semanticExcluded: number;
   deep: "requested" | "automatic" | false;
   terms: string[];
   scopeFacts: number;
-  keywordMatches: number;
+  keywordMatches: number | null;
   retrieval: RetrievalExplain;
   candidates: number;
   evaluated: number;
@@ -196,10 +198,12 @@ export async function ask(store: Store, request: AskRequest, settings: Settings,
   if (deps.runBudget && request.maxCost !== undefined) throw new Error("Set the cost limit on the shared RunBudget, not on one search.");
   const terms = [...new Set([...questionTerms(question), ...request.keywords.flatMap(k => k.split(",")).map(k => k.trim().toLowerCase()).filter(Boolean)])];
   const scope = store.countFacts(request.filters);
-  const ranked = terms.length ? store.facts(concepts(terms, true), { ...request.filters, limit: Math.max(scope, 1) }) : [];
-  const autoDeep = !request.deep && config.autoDeepLimit > 0 && scope <= config.autoDeepLimit;
+  const autoDeep = !request.deep && config.autoDeepLimit > 0 && scope <= config.autoDeepLimit &&
+    request.engine !== "direct" && (request.engine !== "auto" || scope > config.directLimit);
   const deep = request.deep || autoDeep;
   const requested = request.retrieval ?? config.retrieval;
+  const ranked = terms.length && (requested !== "semantic" || deep)
+    ? store.facts(concepts(terms, true), { ...request.filters, limit: Math.max(scope, 1) }) : [];
   const sizeOf = (list: FactRecord[]) => list.reduce((n, f) => n + tokens(JSON.stringify(factInput(f))), 0) + tokens(llmPrompt) + tokens(question);
   const chooseEngine = (count: number, size: () => number): Exclude<Engine, "auto"> => {
     if (request.engine !== "auto") return request.engine;
@@ -222,35 +226,44 @@ export async function ask(store: Store, request: AskRequest, settings: Settings,
   if (requested !== "keyword" && everything && deepEngine !== "direct") {
     retrieval = { ...retrieval, used: "keyword", reason: "Deep evaluation sends every fact in scope to the model, so semantic retrieval was not needed." };
   } else if (requested !== "keyword") {
-    const opened = openRetrieval(requested, store, settings, deps.semantic ?? { cache: true });
-    if (opened.semantic) {
-      try {
-        const semantic = opened.semantic;
-        const run = semantic.facts(await semantic.query(question), request.filters, config.semantic.candidateLimit);
-        retrieval = { ...retrieval, used: opened.used };
-        describeSemantic(retrieval, semantic, run, settings);
-        if (requested === "auto" && !run.indexed) {
-          retrieval = { ...blankExplain(requested, "keyword", "No fact in scope is in the semantic index yet. Run 'ompa embedding sync'."), keywordMatches: ranked.length };
-        } else {
-          if (run.indexed < run.inScope) notes.push(`${run.inScope - run.indexed} facts in scope are not in the semantic index yet; keyword search still covers them. Run 'ompa embedding sync'.`);
-          const semanticKeys = run.hits.map(h => h.key);
-          run.hits.forEach((h, i) => {
-            const m = matches.get(h.key) ?? { keyword: null, semantic: null, similarity: null };
-            matches.set(h.key, { ...m, semantic: i + 1, similarity: Math.round(h.similarity * 10000) / 10000 });
-          });
-          const { keywordWeight, semanticWeight, rrfConstant } = config.hybrid;
-          const order = opened.used === "semantic" ? semanticKeys
-            : fuse([{ keys: ranked.map(f => f.id.value), weight: keywordWeight }, { keys: semanticKeys, weight: semanticWeight }], rrfConstant, request.limit)
-              .map(f => f.key);
-          const known = new Map((everything ?? ranked).map(f => [f.id.value, f]));
-          const fetched = new Map(store.factsByKey(order.filter(k => !known.has(k))).map(f => [f.id.value, f]));
-          candidates = order.flatMap(k => known.get(k) ?? fetched.get(k) ?? []);
-        }
-      } finally {
-        await opened.semantic.close();
+    const options = deps.semantic ?? { cache: config.cache.enabled };
+    const channel = await semanticChannel(requested, store, settings, options,
+      question, (s, v) => s.facts(v, request.filters, config.semantic.candidateLimit));
+    retrieval = channel.retrieval;
+    retrieval.keywordMatches = retrieval.used === "semantic" && !deep ? null : ranked.length;
+    if (retrieval.used !== "keyword") {
+      const { coverage } = retrieval;
+      if (coverage && coverage.indexed < coverage.inScope) {
+        notes.push(`${coverage.inScope - coverage.indexed} facts in scope are not indexed. Use keyword search or run 'ompa embedding sync'.`);
       }
+      const semanticKeys = channel.hits.map(h => h.key);
+      channel.hits.forEach((h, i) => {
+        matches.set(h.key, { keyword: matches.get(h.key)?.keyword ?? null, semantic: i + 1, similarity: Math.round(h.similarity * 10000) / 10000 });
+      });
+      const { keywordWeight, semanticWeight, rrfConstant } = config.hybrid;
+      const order = retrieval.used === "semantic" ? semanticKeys
+        : fuse([{ keys: ranked.map(f => f.id.value), weight: keywordWeight }, { keys: semanticKeys, weight: semanticWeight }],
+          rrfConstant, request.limit).map(f => f.key);
+      const known = new Map((everything ?? ranked).map(f => [f.id.value, f]));
+      const fetched = new Map(store.factsByKey(order.filter(k => !known.has(k))).map(f => [f.id.value, f]));
+      candidates = order.flatMap(k => known.get(k) ?? fetched.get(k) ?? []);
+    }
+  }
+  let semanticExcluded = 0;
+  let localOnly = false;
+  if (!deep && request.engine === "auto" && retrieval.used !== "keyword" && candidates.length > config.directLimit) {
+    // Limit the extra model work, not local recall. If no model would run, keep every direct result.
+    const extra = new Set<number>();
+    for (const [id, match] of matches) {
+      if (match.keyword === null) extra.add(id);
+      if (extra.size >= config.semantic.evaluationLimit) break;
+    }
+    const eligible = candidates.filter(f => matches.get(f.id.value)!.keyword !== null || extra.has(f.id.value));
+    if (eligible.length > config.directLimit) {
+      semanticExcluded = candidates.length - eligible.length;
+      candidates = eligible;
     } else {
-      retrieval = { ...retrieval, used: "keyword", reason: opened.reason };
+      localOnly = true;
     }
   }
   if (everything) {
@@ -260,7 +273,7 @@ export async function ask(store: Store, request: AskRequest, settings: Settings,
   const inputs = candidates.map(factInput);
   const inputTokens = inputs.map(i => tokens(JSON.stringify(i)));
   const allTokens = inputTokens.reduce((a, b) => a + b, 0) + tokens(llmPrompt) + tokens(question);
-  const engine = deepEngine ?? chooseEngine(candidates.length, () => allTokens);
+  const engine = localOnly ? "direct" : deepEngine ?? chooseEngine(candidates.length, () => allTokens);
 
   const evaluateCount = engine === "direct" ? 0 : deep ? candidates.length : Math.min(candidates.length, config.judgeLimit);
   const skipped = engine === "direct" ? 0 : candidates.length - evaluateCount;
@@ -268,10 +281,12 @@ export async function ask(store: Store, request: AskRequest, settings: Settings,
   const failedIds = new Set<number>();
   const explain: Explain = {
     engine, requestedEngine: request.engine, deep: request.deep ? "requested" : autoDeep ? "automatic" : false, terms,
-    scopeFacts: scope, keywordMatches: ranked.length, retrieval, candidates: candidates.length, evaluated: 0, skipped, failed: 0, cacheHits: 0,
+    semanticExcluded,
+    scopeFacts: scope, keywordMatches: retrieval.keywordMatches, retrieval, candidates: candidates.length, evaluated: 0, skipped, failed: 0, cacheHits: 0,
     requests: 0, models: [], tokens: { input: 0, output: 0 }, costUsd: { reported: null, estimated: null, unreportedRequests: 0 }, elapsedMs: 0,
   };
-  if (skipped) notes.push(`Evaluated the ${evaluateCount} best-ranked of ${candidates.length} candidates. Use --deep or narrower filters to evaluate all of them.`);
+  if (skipped) notes.push(`Selected the ${evaluateCount} best-ranked of ${candidates.length} candidates. Use --deep or narrower filters to evaluate all of them.`);
+  if (semanticExcluded) notes.push(`Held back ${semanticExcluded} semantic-only matches from automatic evaluation. Use -e direct to inspect local results or --deep to evaluate the entire scope.`);
 
   if (engine !== "direct" && evaluateCount) {
     const runBudget = deps.runBudget ?? new RunBudget(config, request.maxCost);

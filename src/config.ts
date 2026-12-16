@@ -62,6 +62,8 @@ export const Settings = z.strictObject({
     semantic: z.strictObject({
       /** Nearest neighbours taken from the semantic index before fusion and evaluation. */
       candidateLimit: z.int().min(1).max(1000).default(100),
+      /** Additional semantic-only candidates for automatic evaluation, not a limit on local retrieval. */
+      evaluationLimit: z.int().min(1).max(1000).default(10),
       /** Overrides the model's calibrated floor for weak neighbours; 0 keeps every neighbour. */
       minSimilarity: z.number().min(0).max(1).optional(),
     }).prefault({}),
@@ -160,6 +162,7 @@ const template = `# omp-archive settings. Remove the leading # to change a value
 
 # [search.semantic]
 # candidateLimit = 100
+# evaluationLimit = 10    # extra semantic candidates for the auto engine, except deep searches
 # minSimilarity = 0.74     # default: the model's calibrated floor
 
 # [search.hybrid]

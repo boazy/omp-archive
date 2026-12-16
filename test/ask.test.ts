@@ -12,6 +12,9 @@ import type { Fact } from "../src/extract";
 import type { ModelClient, Pricing } from "../src/models";
 import { preserve } from "../src/preserve";
 import { Store } from "../src/store";
+import { memoryReader, SemanticSearch } from "../src/semantic";
+import { type Embedder } from "../src/embed-client";
+import { profileHash, profileOf } from "../src/embed-model";
 
 const model = ModelId.parse("example/small");
 const base = Settings.parse({});
@@ -143,6 +146,46 @@ describe("automatic engine thresholds", () => {
     expect((await ask(store, request("Which iron one?", { filters: { project: "/big" } }), tight, deps)).engine).toBe("judge");
     expect(calls.llm).toBe(0);
   });
+});
+
+test("automatic evaluation caps additional semantic work without truncating local or deep results", async () => {
+  const profile = profileOf("multilingual-e5-small", "int8");
+  const embedder: Embedder = {
+    profile, profileHash: profileHash(profile), pid: 0, loadMs: 0, dimensions: 384,
+    async embed(_, texts) { return texts.map(() => new Float32Array(384).fill(1, 0, 1)); },
+    async close() {},
+  };
+  const reader = await memoryReader(store, base, embedder, "int8", new Map());
+  try {
+    const options = { embedder, reader, cache: false };
+    const { deps } = fakes();
+    deps.semantic = options;
+    const narrow = await ask(store, request("chosen", { retrieval: "hybrid" }), base, deps);
+    expect(narrow).toMatchObject({ engine: "direct", evaluated: 0, explain: { keywordMatches: 1 } });
+    const query = request("porcelain", { retrieval: "hybrid", limit: 5 });
+    const result = await ask(store, query, base, deps);
+    expect(result.explain).toMatchObject({ engine: "smol", keywordMatches: 20, candidates: 30, semanticExcluded: 90 });
+    expect(result.evaluated).toBe(30);
+    const direct = await ask(store, { ...query, engine: "direct" }, base, deps);
+    expect(direct.candidates).toBe(120);
+    const uncapped = await ask(store, { ...query, deep: true }, base, deps);
+    expect(uncapped.evaluated).toBe(521);
+    const limited = Settings.parse({ search: { semantic: { evaluationLimit: 5 } } });
+    const free = await ask(store, { ...query, retrieval: "semantic" }, limited, deps);
+    expect(free).toMatchObject({ engine: "direct", candidates: 100, evaluated: 0 });
+    expect(free.explain.keywordMatches).toBeNull();
+    expect(renderQuery("ask", free)).not.toContain("Keyword matches");
+    // The stale entry ranks well below the first K. It still must not count as covered.
+    const staleReader = { ...reader, hashes: (kind: "fact" | "session", ids: string[]) => {
+      const hashes = reader.hashes(kind, ids);
+      hashes.set("500", "changed");
+      return hashes;
+    } };
+    const search = SemanticSearch.open(store, limited, { ...options, reader: staleReader });
+    const runs = search.facts(await search.query("teapot"), {}, 1);
+    expect(runs).toMatchObject({ stale: 1, inScope: 521, indexed: 520 });
+    await search.close();
+  } finally { reader.close(); }
 });
 
 describe("explicit engines", () => {

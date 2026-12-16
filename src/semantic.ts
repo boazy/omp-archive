@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import type { Precision, Retrieval, Settings } from "./config";
 import { EmbeddingUnavailable, type Embedder, openEmbedder, unavailableReason } from "./embed-client";
+import { errorMessage } from "./errors";
 import { models, PROJECTION_VERSION } from "./embed-model";
-import { currentDocuments, IndexUnavailable, type Kind, openReader, type SemanticReader, textHash } from "./semantic-index";
+import { currentDocuments, type Kind, openReader, type SemanticReader, textHash } from "./semantic-index";
 import type { Concept } from "./query";
 import type { FactFilters, FactRecord, Filters, SearchHit, Store } from "./store";
 import { encodeGeneration, RowBuilder, topK, VectorFile } from "./vectors";
@@ -27,7 +28,7 @@ export interface SemanticRun<K> {
   indexed: number;
   /** Neighbours under the similarity floor. */
   weak: number;
-  /** Rows skipped because their source changed since the last sync. */
+  /** Entities skipped because their source changed since the last sync. */
   stale: number;
   scoreMs: number;
 }
@@ -148,22 +149,29 @@ export class SemanticSearch {
     const floor = similarityFloor(this.settings);
     let weak = 0;
     for (const s of best) if (s < floor) weak++;
-    const rejected = new Set<K>();
-    let hits: SemanticHit<K>[] = [];
-    // Normally one pass; a pass repeats only when rows went stale since the last sync.
-    for (;;) {
-      const top = topK(keys, best, limit, order, i => best[i] < floor || rejected.has(keys[i]));
-      const { current, indexed } = hashes(top.map(t => t.key));
-      const stale = top.filter(t => current.get(String(t.key)) !== indexed.get(String(t.key)));
-      if (!stale.length) { hits = top.map(t => ({ key: t.key, similarity: t.score })); break; }
-      for (const t of stale) rejected.add(t.key);
+    // Coverage describes the scope, not just the winners. Bound the temporary projection maps
+    // and check low-scoring entities as well, before selecting top K.
+    let stale = 0;
+    const batchSize = 1024;
+    for (let offset = 0; offset < keys.length; offset += batchSize) {
+      const batch = keys.slice(offset, offset + batchSize);
+      const { current, indexed } = hashes(batch);
+      for (let i = 0; i < batch.length; i++) {
+        const key = String(batch[i]);
+        if (!indexed.has(key) || current.get(key) !== indexed.get(key)) {
+          if (best[offset + i] < floor) weak--;
+          best[offset + i] = NaN;
+          stale++;
+        }
+      }
     }
-    return { hits, inScope, indexed: keys.length - rejected.size, weak, stale: rejected.size, scoreMs: performance.now() - started };
+    const hits = topK(keys, best, limit, order, i => best[i] < floor).map(t => ({ key: t.key, similarity: t.score }));
+    return { hits, inScope, indexed: keys.length - stale, weak, stale, scoreMs: performance.now() - started };
   }
 
   async close() {
-    await this.embedder?.close();
-    if (!this.options.reader) this.reader.close();
+    try { await this.embedder?.close(); }
+    finally { if (!this.options.reader) this.reader.close(); }
   }
 }
 
@@ -241,18 +249,28 @@ export function blankExplain(requested: Retrieval, used: Used, reason?: string):
   };
 }
 
-/**
- * Chooses how to retrieve. Explicit semantic or hybrid retrieval fails with an actionable message when
- * the model or index is unavailable; auto falls back to keywords and says why.
- */
-export function openRetrieval(requested: Retrieval, store: Store, settings: Settings, options: SemanticOptions):
-  { used: Used; semantic?: SemanticSearch; reason?: string } {
-  if (requested === "keyword") return { used: "keyword" };
+/** Isolate the optional channel, including lazy worker startup and scoring. Never suppress a
+ * keyword or evaluation error. Explicit retrieval requests must not silently change modes. */
+export async function semanticChannel<K>(requested: Retrieval, store: Store, settings: Settings, options: SemanticOptions,
+  text: string, score: (search: SemanticSearch, vector: Float32Array) => SemanticRun<K>) {
+  if (requested === "keyword") return { retrieval: blankExplain(requested, "keyword"), hits: [] };
   try {
-    return { used: requested === "auto" ? "hybrid" : requested, semantic: SemanticSearch.open(store, settings, options) };
+    const search = SemanticSearch.open(store, settings, options);
+    try {
+      const run = score(search, await search.query(text));
+      const retrieval = blankExplain(requested, requested === "auto" ? "hybrid" : requested);
+      describeSemantic(retrieval, search, run, settings);
+      if (requested === "auto" && !run.indexed) {
+        retrieval.used = "keyword";
+        retrieval.fusion = null;
+        retrieval.reason = "Nothing in scope is indexed. Run 'ompa embedding sync'.";
+      }
+      return { retrieval, hits: run.hits };
+    } finally { await search.close(); }
   } catch (error) {
-    if (requested !== "auto" || !(error instanceof EmbeddingUnavailable || error instanceof IndexUnavailable)) throw error;
-    return { used: "keyword", reason: error.message };
+    const reason = `${errorMessage(error).split("\n")[0]} Check 'ompa embedding status' and 'ompa embedding verify'.`;
+    if (requested !== "auto") throw new EmbeddingUnavailable(reason, { cause: error });
+    return { retrieval: blankExplain(requested, "keyword", reason), hits: [] };
   }
 }
 
@@ -293,30 +311,19 @@ async function search<K, R>(store: Store, settings: Settings, request: SearchReq
   load: (keys: K[]) => R[], keyOf: (r: R) => K): Promise<{ results: R[]; retrieval: RetrievalExplain }> {
   const { limit } = request.filters;
   const pool = request.retrieval === "keyword" ? limit : Math.max(limit, settings.search.semantic.candidateLimit);
-  const keyword = keywordFn(pool);
-  const keywordOnly = (reason?: string) => {
-    const retrieval = blankExplain(request.retrieval, "keyword", reason);
-    retrieval.keywordMatches = keyword.keys.length;
+  const keyword = request.retrieval === "semantic" ? { keys: [], rows: new Map<K, R>() } : keywordFn(pool);
+  const { retrieval, hits } = await semanticChannel(request.retrieval, store, settings, options, request.text,
+    (s, v) => semanticFn(s, v, pool));
+  if (retrieval.used !== "semantic") retrieval.keywordMatches = keyword.keys.length;
+  if (retrieval.used === "keyword") {
     return { results: keyword.keys.slice(0, limit).map(k => keyword.rows.get(k)!), retrieval };
-  };
-  const opened = openRetrieval(request.retrieval, store, settings, options);
-  if (!opened.semantic) return keywordOnly(opened.reason);
-  try {
-    const semantic = opened.semantic;
-    const run = semanticFn(semantic, await semantic.query(request.text), pool);
-    if (request.retrieval === "auto" && !run.indexed) return keywordOnly("Nothing in scope is in the semantic index yet. Run 'ompa embedding sync'.");
-    const retrieval = blankExplain(request.retrieval, opened.used);
-    retrieval.keywordMatches = opened.used === "hybrid" ? keyword.keys.length : null;
-    describeSemantic(retrieval, semantic, run, settings);
-    const { keywordWeight, semanticWeight, rrfConstant } = settings.search.hybrid;
-    const order = (opened.used === "semantic" ? run.hits.map(h => h.key)
-      : fuse([{ keys: keyword.keys, weight: keywordWeight }, { keys: run.hits.map(h => h.key), weight: semanticWeight }], rrfConstant, limit).map(f => f.key))
-      .slice(0, limit);
-    const loaded = new Map(load(order.filter(k => !keyword.rows.has(k))).map(r => [keyOf(r), r]));
-    return { results: order.flatMap(k => keyword.rows.get(k) ?? loaded.get(k) ?? []), retrieval };
-  } finally {
-    await opened.semantic.close();
   }
+  const { keywordWeight, semanticWeight, rrfConstant } = settings.search.hybrid;
+  const order = (retrieval.used === "semantic" ? hits.map(h => h.key)
+    : fuse([{ keys: keyword.keys, weight: keywordWeight }, { keys: hits.map(h => h.key), weight: semanticWeight }], rrfConstant, limit).map(f => f.key))
+    .slice(0, limit);
+  const loaded = new Map(load(order.filter(k => !keyword.rows.has(k))).map(r => [keyOf(r), r]));
+  return { results: order.flatMap(k => keyword.rows.get(k) ?? loaded.get(k) ?? []), retrieval };
 }
 
 /** `fact search` with any retrieval. Without semantic retrieval the result equals keyword search. */

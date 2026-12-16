@@ -4,8 +4,9 @@ import { compress, describeCompression } from "./compress";
 import { loadSettings, paths } from "./config";
 import { SessionId, type Complete, type SessionInfo } from "./domain";
 import { errorMessage } from "./errors";
-import { extract, type Knowledge } from "./extract";
-import { openModel, type ModelClient } from "./models";
+import { alternativeSlugs, extract, type Knowledge } from "./extract";
+import type { SessionSlug } from "./ids";
+import { ModelCompletionError, openModel, type ModelClient } from "./models";
 import { preserve, type SavedMessage } from "./preserve";
 import { listSessions, readSession } from "./source";
 import { Store } from "./store";
@@ -92,24 +93,26 @@ async function main() {
         if (!conversation.messages.length) { tally.empty++; skip(info, "no messages"); continue; }
         const saved: SavedMessage[] = [];
         for (const message of conversation.messages) saved.push(await preserve(message, settings, complete));
-        const save = (knowledge?: Knowledge) => {
+        const save = (knowledge?: Knowledge, alternatives?: SessionSlug[]) => {
           const now = statSync(info.file);
           if (snapshot.size !== now.size || snapshot.mtimeMs !== now.mtimeMs || snapshot.ino !== now.ino) {
             throw new Error("the session file changed while it was being archived");
           }
-          store!.save(conversation, saved, knowledge);
+          store!.save(conversation, saved, knowledge, alternatives);
         };
         let knowledge: Knowledge | undefined;
         if (complete) {
           try {
-            knowledge = await extract(saved, settings.extraction.chunkBytes, complete);
+            knowledge = await extract(saved, settings.extraction.chunkBytes, complete, info.title);
           } catch (error) {
             // A subsequent run retries missing facts. Don't replace an existing extraction on failure.
             if (!store!.current(info, false)) save();
-            throw new Error(`fact extraction failed: ${errorMessage(error)}`);
+            const reason = `fact extraction failed: ${errorMessage(error)}`;
+            store!.markFailed(info.id, reason);
+            throw new Error(reason);
           }
         }
-        save(knowledge);
+        save(knowledge, knowledge && complete && !store!.has(info.id) ? await slugAlternatives(store!, knowledge, complete) : undefined);
         tally.archived++;
         tally.messages += saved.length;
         if (text) {
@@ -133,6 +136,30 @@ async function main() {
     throw new Error(`${count(tally.failed, "session")} could not be fully archived. `
       + "Their OMP session files are unchanged. Run the same command again to retry.");
   }
+}
+
+const SLUG_ATTEMPTS = 2;
+
+/**
+ * For a new session whose suggested slugs are all taken, asks the model for alternatives a bounded
+ * number of times. The store falls back to title words and a short suffix when none is free.
+ */
+async function slugAlternatives(store: Store, knowledge: Knowledge, complete: Complete): Promise<SessionSlug[]> {
+  const taken = [...knowledge.slugs ?? []];
+  if (!taken.length || store.freeSlug(taken)) return [];
+  for (let attempt = 0; attempt < SLUG_ATTEMPTS; attempt++) {
+    let suggestions: SessionSlug[];
+    try {
+      suggestions = await alternativeSlugs(knowledge.summary, taken, complete);
+    } catch (error) {
+      if (error instanceof ModelCompletionError) return [];
+      throw error;
+    }
+    const free = store.freeSlug(suggestions);
+    if (free) return [free];
+    taken.push(...suggestions);
+  }
+  return [];
 }
 
 /** Original OMP sessions and whether the archive holds their current version. */

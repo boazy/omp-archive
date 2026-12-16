@@ -208,22 +208,23 @@ describe("createComplete", () => {
 	});
 
 	const source: Message = { id: EntryId.parse("a1"), role: "assistant", text: "Use SQLite.", timestamp: 1, parent: null };
-	const valid = { summary: "Chose SQLite", tags: ["storage"], facts: [
-		{ kind: "decision", subject: "Database", content: "SQLite", sources: [source.id], status: "confirmed" } satisfies Fact,
-	] };
+	const decision = { kind: "decision", subject: "Database", content: "SQLite", sources: [source.id], status: "confirmed" } satisfies Fact;
+	const valid = { summary: "Chose SQLite", tags: ["storage"], facts: [{ ...decision, ref: "f1" }] };
 	const chain = plan("anthropic/claude-haiku-4-5", "google/gemini-3.5-flash");
 
 	test.each([
 		"not JSON",
 		JSON.stringify({ ...valid, tags: "not an array" }),
 		JSON.stringify({ ...valid, facts: [{ ...valid.facts[0], sources: ["unknown"] }] }),
+		JSON.stringify({ ...valid, relations: [{ from: "f1", type: "accepts", to: "f9" }] }),
+		JSON.stringify({ ...valid, facts: [valid.facts[0], valid.facts[0]] }),
 	])("only a valid extraction wins the fallback chain: %s", async invalid => {
 		const backend = fakeBackend({}, [haiku, flash], {
 			send: async m => reply(m.id === haiku.id ? invalid : JSON.stringify(valid)),
 		});
 		const complete = createComplete(resolveCandidates(chain, backend), backend);
 		const result = await extract([source], 4096, complete);
-		expect(result.facts).toEqual(valid.facts);
+		expect(result.facts).toEqual([decision]);
 		expect(result.models).toEqual([ModelId.parse("google/gemini-3.5-flash")]);
 		expect(backend.sent).toHaveLength(2);
 	});

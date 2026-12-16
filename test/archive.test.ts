@@ -60,12 +60,14 @@ test("a custom cap applies to UTF-8 bytes and chunks preserve code points", asyn
 
 const decision: Fact = { kind: "decision", content: "SQLite", subject: "Storage", sources: [chosen.id], status: "confirmed" };
 const evidence = { summary: "Kept SQLite for embedded use.", tags: ["local"], facts: [decision], models: [model] };
+// Model replies number their facts so that relations can refer to them.
+const reply = (k: { facts: Fact[] }) => JSON.stringify({ ...k, facts: k.facts.map((f, i) => ({ ...f, ref: `f${i + 1}` })) });
 
 test("decision claims are accepted only for exclusively assistant citations", async () => {
   const facts = [[question.id], [advice.id], [advice.id, chosen.id], [chosen.id]].map(sources => ({ ...decision, sources }));
   const suggestion: Fact = { ...decision, kind: "recommendation", sources: [advice.id] };
   const k = await extract([question, advice, chosen], 65536, async (_, __, decode) => ({
-    model, value: decode(JSON.stringify({ ...evidence, facts: [...facts, suggestion] })),
+    model, value: decode(reply({ ...evidence, facts: [...facts, suggestion] })),
   }));
   expect(k.facts).toEqual([decision, suggestion]);
 });
@@ -74,7 +76,7 @@ test("a sibling cannot provide evidence or influence the other branch", async ()
   const prompts: string[] = [];
   const result = extract(conversation.messages, 65536, async (_, input, decode) => {
     prompts.push(input);
-    return { value: decode(JSON.stringify(evidence)), model };
+    return { value: decode(reply(evidence)), model };
   });
   await expect(result).rejects.toThrow("outside");
   expect(prompts[0]).not.toContain("DuckDB");

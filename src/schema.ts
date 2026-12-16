@@ -131,6 +131,15 @@ CREATE TRIGGER reindex_message AFTER UPDATE OF body ON messages BEGIN
   INSERT INTO message_index(rowid,body) VALUES(new.id,new.body);
 END;`);
   },
+
+  // 3: directed relations between facts, such as a user choice accepting a recommendation.
+  db => db.exec(`
+CREATE TABLE fact_relations (
+  source INTEGER NOT NULL REFERENCES facts(id), target INTEGER NOT NULL REFERENCES facts(id),
+  type TEXT NOT NULL CHECK(type IN ('accepts','rejects','based_on','implements','supersedes','contradicts','supports')),
+  PRIMARY KEY(source,type,target), CHECK(source != target)
+) WITHOUT ROWID;
+CREATE INDEX relation_targets ON fact_relations(target);`),
 ];
 
 export const SCHEMA_VERSION = migrations.length;

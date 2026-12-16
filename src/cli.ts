@@ -222,6 +222,13 @@ outputOptions(fact.command("show")
   .addHelpText("after", examples("fact show 4f4", "fact show desk-lamp/bulb-choice"))
   .action((ref, options) => query("fact", options, store => store.fact(ref)));
 
+outputOptions(fact.command("related")
+  .summary("Show facts explicitly linked to a fact")
+  .description(`Show facts that this fact accepts, rejects, is based on, implements, supersedes, contradicts or supports, and facts that point to it.`)
+  .argument("<fact>", "Short fact ID, such as 4f4, or session-slug/fact-slug", nonempty))
+  .addHelpText("after", examples("fact related 4f4", "fact related desk-lamp/bulb-choice -j"))
+  .action((ref, options) => query("related", options, store => store.related(ref)));
+
 program.commandsGroup("Archive OMP sessions:");
 
 const source = group(program, "source", "Preview, import and compress original OMP sessions",

@@ -1,6 +1,6 @@
 import type { Settings } from "./config";
 import type { EntryId, SessionId } from "./domain";
-import type { ArchivedMessage, FactDetail, FactRecord, SearchHit, SessionListing, SessionView, Stats } from "./store";
+import type { ArchivedMessage, FactDetail, FactRecord, RelatedFacts, SearchHit, SessionListing, SessionView, Stats } from "./store";
 
 // Human-readable terminal output for query commands. Plain text only: spaces, line breaks and a few
 // box-drawing characters, so it stays readable without color.
@@ -20,6 +20,7 @@ export interface QueryResults {
   search: SearchHit[];
   facts: FactRecord[];
   fact: FactDetail;
+  related: RelatedFacts;
   tree: SessionView;
   show: SessionView;
   message: ArchivedMessage & { session: SessionId };
@@ -35,6 +36,7 @@ const renderers: { [C in QueryCommand]: (result: QueryResults[C], width: number)
   search: renderHits,
   facts: renderFacts,
   fact: renderFact,
+  related: renderRelated,
   tree: renderTree,
   show: renderShow,
   message: renderMessage,
@@ -246,6 +248,21 @@ function renderFact(f: FactDetail, width: number) {
   }
   const first = f.sources[0];
   if (first) lines.push("", ...hint("Read the first source in context:", `ompa session show ${inline(f.session_slug)} --leaf ${inline(first)}`, width));
+  return lines;
+}
+
+/** `4f4 accepts 4f1`, read in the direction of the stored relation. */
+function relationLine(anchor: FactRecord, r: RelatedFacts["relations"][number]) {
+  const verb = r.type.replace("_", " ");
+  const [from, to] = r.direction === "outgoing" ? [anchor.id, r.fact.id] : [r.fact.id, anchor.id];
+  return `${from} ${verb} ${to}${r.fact.retired === null ? "" : " (retired)"}`;
+}
+
+function renderRelated({ fact, relations }: RelatedFacts, width: number) {
+  const lines = factBlock(fact, width);
+  if (!relations.length) return [...lines, "", ...wrap(`No explicit relations. Read the sources for nearby evidence.`, width)];
+  lines.push("", plural(relations.length, "relation"));
+  for (const r of relations) lines.push("", relationLine(fact, r), ...factBlock(r.fact, width).slice(1).map(line => `  ${line}`));
   return lines;
 }
 

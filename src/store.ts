@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { existsSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { EntryId, type Conversation, type Message, type ModelId, SessionId } from "./domain";
-import { promptVersion, type Fact, type Knowledge } from "./extract";
+import { promptVersion, type Fact, type Knowledge, type RelationType } from "./extract";
 import { FactId, factSlug, type FactSlug, type SessionSlug, titleSlugs } from "./ids";
 import type { SavedMessage } from "./preserve";
 import type { DateRange } from "./dates";
@@ -75,6 +75,18 @@ export interface FactRecord extends Omit<Fact, "reason" | "sources" | "slug"> {
   /** Time of the latest supporting message. */
   timestamp: number;
   sources: EntryId[];
+}
+
+/** `outgoing`: this fact → other (this fact accepts the other). `incoming`: other → this fact. */
+export interface FactRelation {
+  direction: "outgoing" | "incoming";
+  type: RelationType;
+  fact: FactRecord & { retired: number | null };
+}
+
+export interface RelatedFacts {
+  fact: FactDetail;
+  relations: FactRelation[];
 }
 
 export interface FactDetail extends FactRecord {
@@ -224,6 +236,11 @@ export class Store {
     return !!this.db.query("SELECT 1 FROM sessions WHERE id=?").get(id);
   }
 
+  /** Records a failed extraction. Earlier facts stay until a later extraction succeeds. */
+  markFailed(id: SessionId, error: string) {
+    this.db.run("UPDATE sessions SET extraction_status='failed',extraction_error=? WHERE id=?", [error.slice(0, 500), id]);
+  }
+
   /** The first candidate slug no other session uses. */
   freeSlug(candidates: SessionSlug[]) {
     return candidates.find(slug => !this.db.query("SELECT 1 FROM sessions WHERE slug=?").get(slug));
@@ -234,7 +251,7 @@ export class Store {
    * that disappeared are removed; facts left without any supporting message are retired.
    * Without new knowledge, earlier facts stay and the extraction is marked outdated.
    */
-  save(info: Conversation, messages: SavedMessage[], knowledge?: Knowledge, slugs: SessionSlug[] = []) {
+  save(info: Conversation, messages: SavedMessage[], knowledge?: Knowledge, alternatives: SessionSlug[] = []) {
     const db = this.db;
     const putModel = db.query("INSERT OR IGNORE INTO models(name) VALUES (?)");
     const putMessage = db.query(`INSERT INTO messages(session,entry,parent,timestamp,role,body,model_id,effort,
@@ -252,7 +269,7 @@ export class Store {
       if (prior && prior.modified > info.modified) throw new Error(`Newer archive exists for ${info.id}`);
       const now = Date.now();
       if (!prior) {
-        const slug = pickSessionSlug(info.id, [...slugs, ...titleSlugs(info.title)],
+        const slug = pickSessionSlug(info.id, [...knowledge?.slugs ?? [], ...alternatives, ...titleSlugs(info.title)],
           candidate => !!db.query("SELECT 1 FROM sessions WHERE slug=?").get(candidate));
         db.run(`INSERT INTO sessions(id,slug,slug_reversed,project,title,created,modified,archived,lineage,leaf,
           preservation_version,extraction_status) VALUES(?,?,?,?,?,?,?,?,?,?,?,'none')`,
@@ -317,7 +334,7 @@ export class Store {
       VALUES(?1,(SELECT id FROM messages WHERE session=?2 AND entry=?3 AND (?4 != 'decision' OR role='assistant')))`);
     const slugTaken = (slug: string) => !!db.query("SELECT 1 FROM facts WHERE session=? AND slug=?").get(session, slug);
     const created: { id: number; entries: Set<string> }[] = [];
-    incoming.forEach(({ fact, entries }, index) => {
+    const rows = incoming.map(({ fact, entries }, index) => {
       const match = matches.get(index);
       let id: number;
       if (match) {
@@ -327,13 +344,21 @@ export class Store {
         db.run("DELETE FROM fact_sources WHERE fact=?", [id]);
       } else {
         const { next } = db.query<{ next: number }, []>("UPDATE counters SET next=next+1 WHERE name='fact' RETURNING next-1 next").get()!;
-        const slug = uniqueSlug(factSlug(fact.subject), slugTaken);
+        const slug = uniqueSlug(fact.slug ?? factSlug(fact.subject), slugTaken);
         id = Number(db.run(`INSERT INTO facts(public,session,slug,kind,subject,content,reason,status,timestamp)
           VALUES(?,?,?,?,?,?,?,?,0)`, [next, session, slug, fact.kind, fact.subject, fact.content, fact.reason ?? null, fact.status]).lastInsertRowid);
         created.push({ id, entries });
       }
       for (const entry of entries) putSource.run(id, session, entry, fact.kind);
+      return id;
     });
+    // Extracted relations replace earlier ones within this session. Links to other sessions stay.
+    db.run(`DELETE FROM fact_relations WHERE source IN (SELECT id FROM facts WHERE session=?1)
+      AND target IN (SELECT id FROM facts WHERE session=?1)`, [session]);
+    for (const { from, type, to } of knowledge.relations ?? []) {
+      if (rows[from] === undefined || rows[to] === undefined || rows[from] === rows[to]) throw new Error("Relation between unknown facts");
+      db.run("INSERT OR IGNORE INTO fact_relations VALUES(?,?,?)", [rows[from], rows[to], type]);
+    }
     for (const retired of unused) {
       db.run("UPDATE facts SET retired=? WHERE id=?", [now, retired.id]);
       for (const replacement of created) {
@@ -461,6 +486,22 @@ export class Store {
     const replacements = this.db.query<{ public: number }, [number]>(`SELECT f.public FROM fact_replacements r
       JOIN facts f ON f.id=r.replacement WHERE r.retired=? ORDER BY f.public`).all(key).map(r => FactId.of(r.public));
     return { ...toFact(fact), retired, replacements };
+  }
+
+  /** Facts explicitly related to a fact, in both directions. */
+  related(ref: string): RelatedFacts {
+    const fact = this.fact(ref);
+    type Row = FactRow & { retired: number | null; direction: "outgoing" | "incoming"; type: RelationType };
+    const select = (direction: string) => `SELECT '${direction}' direction,r.type,${factColumns("f.retired,")}`;
+    const rows = this.db.query<Row, [number, number]>(`${select("outgoing")} JOIN fact_relations r ON r.target=f.id
+        WHERE r.source=(SELECT id FROM facts WHERE public=?1)
+      UNION ALL ${select("incoming")} JOIN fact_relations r ON r.source=f.id
+        WHERE r.target=(SELECT id FROM facts WHERE public=?2)
+      ORDER BY direction DESC, type, public`).all(fact.id.value, fact.id.value);
+    return {
+      fact,
+      relations: rows.map(({ direction, type, retired, ...row }) => ({ direction, type, fact: { ...toFact(row), retired } })),
+    };
   }
 
   /** One archived message with its full text. */

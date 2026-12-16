@@ -12,6 +12,8 @@ export interface Embedder {
   readonly dimensions: number;
   /** Time from spawning the worker until the model was ready. */
   readonly loadMs: number;
+  /** The worker process. */
+  readonly pid: number;
   embed(kind: "query" | "passage", texts: string[]): Promise<Float32Array[]>;
   close(): Promise<void>;
 }
@@ -144,7 +146,7 @@ export async function openEmbedder(settings: Settings): Promise<Embedder> {
   const dimensions = spec.dimensions;
 
   return {
-    profile, profileHash: profileHash(profile), dimensions, loadMs,
+    profile, profileHash: profileHash(profile), dimensions, loadMs, pid: child.pid,
     async embed(kind, texts) {
       const out: Float32Array[] = [];
       for (let from = 0; from < texts.length; from += MAX_TEXTS_PER_REQUEST) {

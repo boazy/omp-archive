@@ -576,7 +576,8 @@ export class Store {
   /** Sessions whose title, summary or tags match, best first. */
   searchSessions(list: Concept[], filters: Filters): SearchHit[] {
     const where = activityScope(sessionScope(new Where(), filters), filters);
-    matchConcepts(where, list, "session_index", "s.rowid", "s.title||' '||coalesce(s.summary,'')");
+    matchConcepts(where, list, "session_index", "s.rowid",
+      "s.title||' '||coalesce(s.summary,'')||' '||coalesce((SELECT group_concat(tag,' ') FROM session_tags WHERE session=s.id),'')");
     return this.ranked<SearchHit>(`SELECT s.id,s.slug,s.project,s.title,NULL entry,NULL role,
       coalesce(r.snippet,substr(s.title,1,120)) snippet,coalesce(r.score,0) score FROM sessions s
       LEFT JOIN (SELECT rowid,snippet(session_index,-1,'[',']','…',28) snippet,bm25(session_index,5,3,1) score
@@ -730,27 +731,28 @@ export class Store {
 
     type Row = FactRow & { key: number; retired: number | null };
     const select = `SELECT ${factColumns("f.id key,f.retired,")}`;
-    const citing = db.query<Row, [string, number]>(`${select} WHERE f.retired IS NULL AND f.id IN
-      (SELECT fs.fact FROM fact_sources fs WHERE fs.message IN (SELECT value FROM json_each(?))) ORDER BY f.timestamp, f.public LIMIT ?`)
-      .all(keys, FACT_LIMIT + 1);
-    if (citing.length > FACT_LIMIT) {
-      citing.pop();
-      omitted.facts = db.query<{ n: number }, [string]>(`SELECT count(DISTINCT fs.fact) n FROM fact_sources fs JOIN facts f ON f.id=fs.fact
-        WHERE f.retired IS NULL AND fs.message IN (SELECT value FROM json_each(?))`).get(keys)!.n - FACT_LIMIT;
-    }
-    // Relations of the anchor fact, or of the facts that cite an anchor message.
-    const centers = anchorFacts.length ? anchorFacts
-      : citing.filter(f => f.sources && (JSON.parse(f.sources) as string[]).some(e => anchorSet.has(e))).map(f => f.public);
+    // Find anchor facts and both directions of their links before limiting unrelated neighbors.
+    const centers = anchorFacts.length ? anchorFacts : db.query<{ public: number }, [string, string]>(`SELECT f.public
+      FROM messages m JOIN fact_sources fs ON m.id=fs.message JOIN facts f ON f.id=fs.fact
+      WHERE m.session=? AND m.entry=? AND f.retired IS NULL`).all(session, anchors[0]).map(f => f.public);
     const edges = this.relationsOf(centers.map(FactId.of));
-    const listed = new Set(citing.map(f => f.public));
-    const extra = [...new Set([...anchorFacts, ...edges.flatMap(e => [e.from.value, e.to.value])])].filter(n => !listed.has(n));
-    const others = extra.length ? db.query<Row, [string]>(`${select} WHERE f.public IN (SELECT value FROM json_each(?)) ORDER BY f.public`)
-      .all(JSON.stringify(extra)) : [];
-    view.facts = [...citing, ...others].map(({ key: _, retired, ...row }) => {
-      const fact = toFact(row);
-      return { ...fact, retired, anchor: anchorFacts.includes(fact.id.value), cites_anchor: fact.sources.some(e => anchorSet.has(e)),
-        nearby: listed.has(fact.id.value) };
-    });
+    const required = new Set([...centers, ...edges.flatMap(e => [e.from.value, e.to.value])]);
+    const nearby = db.query<{ public: number }, [string]>(`SELECT f.public FROM facts f WHERE f.retired IS NULL AND f.id IN
+      (SELECT fs.fact FROM fact_sources fs WHERE fs.message IN (SELECT value FROM json_each(?))) ORDER BY f.timestamp, f.public`)
+      .all(keys);
+    const selected = new Set(required);
+    const listed = new Set<number>();
+    for (const { public: id } of nearby) {
+      if (selected.size >= FACT_LIMIT && !required.has(id)) { omitted.facts++; continue; }
+      selected.add(id);
+      listed.add(id);
+    }
+    view.facts = db.query<Row, [string]>(`${select} WHERE f.public IN (SELECT value FROM json_each(?)) ORDER BY f.timestamp,f.public`)
+      .all(JSON.stringify([...selected])).map(({ key: _, retired, ...row }) => {
+        const fact = toFact(row);
+        return { ...fact, retired, anchor: anchorFacts.includes(fact.id.value),
+          cites_anchor: fact.session === session && fact.sources.some(e => anchorSet.has(e)), nearby: listed.has(fact.id.value) };
+      });
     view.relations = edges;
     return view;
   }

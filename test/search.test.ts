@@ -42,7 +42,7 @@ beforeAll(async () => {
   ], [fact("solution", "confirmed", "Build scripts", "Keep CMake for the C++ build; do not add node.js scripts.", "b2")], ["tooling"]);
   await add("s-thai", "Floor lamp", [
     msg("t1", null, "user", "ซื้อโคมไฟตั้งพื้นแล้ว", at("2026-05-20")),
-  ], [fact("user_action" as Fact["kind"], "confirmed", "โคมไฟ", "ซื้อโคมไฟตั้งพื้นแล้ว", "t1")]);
+  ], [fact("user_action" as Fact["kind"], "confirmed", "โคมไฟ", "ซื้อโคมไฟตั้งพื้นแล้ว", "t1")], ["เครื่องประดับบ้าน"]);
 });
 afterAll(() => store.close());
 
@@ -70,6 +70,7 @@ describe("concepts", () => {
     expect(ids(store.facts(concepts(["โคมไฟ"]), { limit: 5 }))).toEqual(["โคมไฟ"]);
     expect(store.searchMessages(concepts(["ตั้งพื้น,nothing"]), { limit: 5 }).map(h => h.entry)).toEqual(["t1"] as never);
     expect(store.searchSessions(concepts(["furniture"]), { limit: 5 }).map(h => h.id)).toEqual(["s-chair"] as never);
+    expect(store.searchSessions(concepts(["ประดับ"]), { limit: 5 }).map(h => h.id)).toEqual(["s-thai"] as never);
   });
 
   test("kind, status, role and session filters narrow results", () => {

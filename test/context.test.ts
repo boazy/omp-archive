@@ -88,6 +88,27 @@ test("a busy fork is cut to a fixed number of continuations and says how many we
   expect(renderQuery("context", view)).toContain("3 more continuations not shown.");
 });
 
+test("the neighborhood cap cannot hide a message anchor's evidence or its links", async () => {
+  const dense = new Store(":memory:");
+  const branch = [msg("early", null, "assistant", "Here are more choices."), msg("pick", "early", "user", "I choose lime."),
+    msg("late", "pick", "assistant", "Noted the lime choice.")];
+  try {
+    dense.save({ id: SessionId.parse("dense"), project: "/example", title: "Color choice", created: 1,
+      modified: 2, file: "x", messages: branch }, await Promise.all(branch.map(m => preserve(m, settings))), {
+      summary: "A selection", tags: [], models: [model],
+      facts: [...Array.from({ length: 46 }, (_, i) => fact("finding", `Color ${i}`, ["early"])),
+        fact("user_choice", "The user chose lime.", ["pick"]), fact("decision", "Choose lime.", ["late"])],
+      relations: [{ from: 47, type: "based_on", to: 46 }],
+    });
+    const view = dense.context("message:pick@dense", { include: "facts", before: 1, after: 0 });
+    expect(view.facts?.filter(f => f.cites_anchor).map(f => f.kind)).toEqual(["user_choice"]);
+    expect(view.facts?.find(f => f.kind === "decision")?.nearby).toBe(false);
+    expect(view.relations?.[0].type).toBe("based_on");
+    expect(view.facts).toHaveLength(40);
+    expect(view.omitted.facts).toBe(8);
+  } finally { dense.close(); }
+});
+
 test("coverage reports message dates, counts and extraction completeness by month and project", () => {
   const coverage = store.coverage("month");
   expect(coverage).toMatchObject({ sessions: 2, messages: 20, facts: 6, extraction: { complete: 1, none: 1, outdated: 0, failed: 0 } });

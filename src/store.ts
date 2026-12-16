@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { EntryId, type Conversation, type Message, type ModelId, SessionId } from "./domain";
@@ -258,6 +259,16 @@ const factColumns = (extra = "") => `f.public,f.slug,s.id session,s.slug session
 
 const toMessage = (m: MessageRow): ArchivedMessage => ({ ...m, effort: m.effort === null ? null : efforts[m.effort] });
 const toFact = ({ public: n, sources, ...row }: FactRow): FactRecord => ({ id: FactId.of(n), ...row, sources: JSON.parse(sources) });
+
+/** The text embedded for a fact. Changing it requires a new PROJECTION_VERSION. */
+export function factProjection(f: { subject: string; content: string; reason: string | null }) {
+  return [f.subject, f.content, f.reason].filter(Boolean).join("\n");
+}
+
+/** The text embedded for a session. Changing it requires a new PROJECTION_VERSION. */
+export function sessionProjection(s: { title: string; summary: string | null; tags: string | null }) {
+  return [s.title, s.summary, s.tags].filter(Boolean).join("\n");
+}
 
 /** Collapses case, Unicode forms and spacing so that a rephrased extraction can match the same claim. */
 function normalizeClaim(text: string) {
@@ -613,6 +624,63 @@ export class Store {
     return this.ranked<FactRow>(`SELECT ${factColumns()} LEFT JOIN (SELECT rowid,bm25(fact_index,5,3,1) score
         FROM fact_index WHERE fact_index MATCH ?) r ON r.rowid=f.id
       WHERE ${where} ORDER BY coalesce(r.score,0)*${factWeight}, f.timestamp DESC LIMIT ?`, list, where, filters.limit).map(toFact);
+  }
+
+  /**
+   * A stable identity for this archive, derived from its first session. Sessions are never deleted,
+   * so the identity survives updates and copies but differs for an unrelated archive. Null when empty.
+   */
+  identity(): string | null {
+    const row = this.db.query<{ id: string }, []>("SELECT id FROM sessions ORDER BY rowid LIMIT 1").get();
+    return row ? createHash("sha256").update(`ompa-archive\0${row.id}`).digest("hex").slice(0, 32) : null;
+  }
+
+  /** Text of every current fact, for the semantic index. IDs and structured fields are left out. */
+  factTexts(ids?: number[]): { key: number; text: string }[] {
+    const where = ids ? "AND public IN (SELECT value FROM json_each(?))" : "";
+    return this.db.query<{ key: number; subject: string; content: string; reason: string | null }, string[]>(
+      `SELECT public key,subject,content,reason FROM facts WHERE retired IS NULL ${where} ORDER BY public`)
+      .all(...ids ? [JSON.stringify(ids)] : []).map(r => ({ key: r.key, text: factProjection(r) }));
+  }
+
+  /** Text of every session: title, summary and tags. */
+  sessionTexts(ids?: string[]): { key: SessionId; text: string }[] {
+    const where = ids ? "WHERE s.id IN (SELECT value FROM json_each(?))" : "";
+    return this.db.query<{ key: SessionId; title: string; summary: string | null; tags: string | null }, string[]>(
+      `SELECT s.id key,s.title,s.summary,(SELECT group_concat(tag,', ') FROM (SELECT tag FROM session_tags WHERE session=s.id ORDER BY tag)) tags
+      FROM sessions s ${where} ORDER BY s.id`).all(...ids ? [JSON.stringify(ids)] : []).map(r => ({ key: r.key, text: sessionProjection(r) }));
+  }
+
+  /** Public numbers of the current facts the filters select, ascending. */
+  factKeys(filters: Omit<FactFilters, "limit">): Int32Array {
+    const where = factScope(filters);
+    return Int32Array.from(this.db.query<[number], Params>(`SELECT f.public FROM facts f JOIN sessions s ON s.id=f.session
+      WHERE ${where} ORDER BY f.public`).values(...where.params).map(r => r[0]));
+  }
+
+  /** IDs of the sessions the filters select, as for session search. */
+  sessionKeys(filters: Omit<Filters, "limit">): Set<string> {
+    const where = activityScope(sessionScope(new Where(), filters), filters);
+    return new Set(this.db.query<{ id: string }, Params>(`SELECT s.id FROM sessions s WHERE ${where}`).all(...where.params).map(r => r.id));
+  }
+
+  /** Current facts by public number, in the given order. */
+  factsByKey(keys: number[]): FactRecord[] {
+    if (!keys.length) return [];
+    const rows = this.db.query<FactRow, [string]>(`SELECT ${factColumns()} WHERE f.retired IS NULL AND f.public IN (SELECT value FROM json_each(?))`)
+      .all(JSON.stringify(keys)).map(toFact);
+    const byKey = new Map(rows.map(f => [f.id.value, f]));
+    return keys.flatMap(k => byKey.get(k) ?? []);
+  }
+
+  /** Sessions as search hits, in the given order. */
+  sessionHits(ids: string[]): SearchHit[] {
+    if (!ids.length) return [];
+    const rows = this.db.query<SearchHit, [string]>(`SELECT s.id,s.slug,s.project,s.title,NULL entry,NULL role,
+      substr(coalesce(s.summary,s.title),1,160) snippet,0 score FROM sessions s WHERE s.id IN (SELECT value FROM json_each(?))`)
+      .all(JSON.stringify(ids));
+    const byId = new Map(rows.map(r => [r.id as string, r]));
+    return ids.flatMap(id => byId.get(id) ?? []);
   }
 
   /** How many current facts the filters select, before any search words. */

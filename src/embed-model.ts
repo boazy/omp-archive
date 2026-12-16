@@ -31,6 +31,11 @@ export interface ModelSpec {
   maxTokens: number;
   prefixes: { query: string; passage: string };
   languages: string;
+  /**
+   * Weakest cosine similarity kept as a semantic candidate. Calibrated on labeled negatives in the
+   * synthetic benchmark; E5 similarities cluster high, so this is model-specific, never universal.
+   */
+  similarityFloor: number;
   /** Tokenizer and configuration files shared by every weight variant. */
   common: Artifact[];
   weights: Record<WeightVariant, Artifact>;
@@ -47,6 +52,7 @@ export const models: Record<ModelName, ModelSpec> = {
     maxTokens: 512,
     prefixes: { query: "query: ", passage: "passage: " },
     languages: "about 100 languages, including cross-language matches",
+    similarityFloor: 0.75,
     common: [
       { file: "config.json", size: 658, sha256: "cb99455288675345e1a4f411438d5d0adbba5fbd3a67ea4fb03c015433b996c1" },
       { file: "tokenizer.json", size: 17082730, sha256: "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39" },

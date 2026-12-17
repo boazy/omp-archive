@@ -72,6 +72,30 @@ test("maintenance updates an enabled semantic index after archiving, and a failu
   db.close();
 }, 60000);
 
+test("maintenance vacuums the archive only once its unused space passes both limits", async () => {
+  using box = await sandbox("A fixture");
+  expect(box.run({ command: "maintain" }).code).toBe(0);
+  const db = new Database(box.database);
+  db.exec(`CREATE TABLE filler(x); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<200)
+    INSERT INTO filler SELECT randomblob(4000) FROM n; DROP TABLE filler`);
+  const free = db.query<{ n: number }, []>("SELECT freelist_count n FROM pragma_freelist_count").get()!.n;
+  db.close();
+  expect(free).toBeGreaterThan(100);
+  // Under 8 MiB unused by default: nothing to do, and nothing printed.
+  expect(box.run({ command: "maintain" }).out).toBe("");
+  // Enough MiB, but not enough of the file.
+  await Bun.write(join(box.home, "cfg/omp-archive/config.toml"), "[vacuum]\nminFreeMiB = 0.5\nminFreePercent = 99\n");
+  expect(box.run({ command: "maintain" }).out).toBe("");
+  await Bun.write(join(box.home, "cfg/omp-archive/config.toml"), "[vacuum]\nminFreeMiB = 0.5\nminFreePercent = 50\n");
+  const preview = box.run({ command: "maintain", dryRun: true });
+  expect(JSON.parse(preview.out).vacuum.freeBytes).toBeGreaterThan(512 * 1024);
+  const vacuumed = box.run({ command: "maintain" });
+  expect(vacuumed.code).toBe(0);
+  const { before, after } = JSON.parse(vacuumed.out).vacuum;
+  expect(after).toBeLessThan(before - 512 * 1024);
+  expect(box.run({ command: "maintain", text: true }).out).not.toContain("Vacuumed");
+}, 30000);
+
 test("machine maintain prints only archive JSON lines and nothing when unchanged", async () => {
   using box = await sandbox("A fixture");
   const first = box.run({ command: "maintain" });

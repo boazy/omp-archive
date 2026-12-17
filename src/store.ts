@@ -53,6 +53,11 @@ export interface Stats extends Space {
   tags: number;
 }
 
+/** Whether the unused space passes both limits, so that rewriting the whole file is worth it. */
+export function vacuumDue({ bytes, freeBytes }: Space, limits: { minFreeMiB: number; minFreePercent: number }) {
+  return freeBytes > 0 && freeBytes >= limits.minFreeMiB * 1024 * 1024 && freeBytes * 100 >= bytes * limits.minFreePercent;
+}
+
 /** Database sizes in bytes before and after a VACUUM. */
 export interface Vacuum {
   before: number;

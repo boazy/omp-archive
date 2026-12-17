@@ -12,7 +12,8 @@ import { rebuildFacts } from "./rebuild";
 import { openEmbedder, unavailableReason } from "./embed-client";
 import { planSync, syncIndex } from "./semantic-index";
 import { listSessions, readSession } from "./source";
-import { Store } from "./store";
+import { Store, vacuumDue } from "./store";
+import { size } from "./display";
 
 /** The CLI validates user input and passes one JSON request as `argv[2]`. */
 const Request = z.strictObject({
@@ -170,10 +171,39 @@ async function main() {
       + "because extraction failed. Run 'ompa fact rebuild --failed' to retry only those.");
   }
   if (command === "maintain") {
-    const problem = await syncEmbeddings(settings, dryRun, text, quiet);
-    if (problem) problems.push(problem);
+    for (const step of [vacuumArchive, syncEmbeddings]) {
+      const problem = await step(settings, dryRun, text, quiet);
+      if (problem) problems.push(problem);
+    }
   }
   if (problems.length) throw new Error(problems.join(" "));
+}
+
+/**
+ * Gives unused archive space back to the disk once it passes the [vacuum] limits. Runs after the
+ * archive writes, so a busy archive only postpones it to the next run.
+ */
+function vacuumArchive(settings: Settings, dryRun: boolean, text: boolean, quiet: boolean) {
+  const { database } = paths();
+  if (!settings.vacuum.auto || !existsSync(database)) return;
+  let store: Store | undefined;
+  try {
+    store = new Store(database, dryRun);
+    const space = store.space();
+    if (!vacuumDue(space, settings.vacuum)) return;
+    if (dryRun) {
+      if (text && !quiet) console.log(`Would vacuum the archive to give back ${size(space.freeBytes)}.`);
+      else if (!text) console.log(JSON.stringify({ vacuum: space }));
+      return;
+    }
+    const result = store.vacuum();
+    if (text && !quiet) console.log(`Vacuumed the archive: gave back ${size(result.before - result.after)}, now ${size(result.after)}.`);
+    else if (!text) console.log(JSON.stringify({ vacuum: result }));
+  } catch (error) {
+    return `The archive was not vacuumed: ${clean(errorMessage(error))} The archive changes are saved; run 'ompa db vacuum' to retry.`;
+  } finally {
+    store?.close();
+  }
 }
 
 /**

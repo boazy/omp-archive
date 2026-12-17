@@ -25,6 +25,12 @@ export const Settings = z.strictObject({
   maxMessageBytes: z.int().min(128).default(32 * 1024),
   archiveAfterDays: days.default(21),
   compressAfterDays: days.default(7),
+  /** Maintenance vacuums the archive once its unused space passes both limits. */
+  vacuum: z.strictObject({
+    auto: z.boolean().default(true),
+    minFreeMiB: z.number().min(0).max(100_000).default(8),
+    minFreePercent: z.number().min(0).max(100).default(20),
+  }).prefault({}),
   extraction: z.strictObject({
     enabled: z.boolean().default(true),
     model: Selector.default(Selector.parse("@smol")),
@@ -127,6 +133,12 @@ const template = `# omp-archive settings. Remove the leading # to change a value
 # archiveAfterDays = 21
 # compressAfterDays = 7
 # maxMessageBytes = 32768
+
+# Maintenance gives unused archive space back to the disk once it passes both limits.
+# [vacuum]
+# auto = true
+# minFreeMiB = 8
+# minFreePercent = 20
 
 # [extraction]
 # enabled = true

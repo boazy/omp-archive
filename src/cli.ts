@@ -411,7 +411,7 @@ outputOptions(source.command("compress")
 function maintenanceRun(cmd: Command, prefix = "") {
   return outputOptions(cmd
     .summary("Compress idle sessions and update the archive")
-    .description(`${prefix}Run maintenance across all projects. By default, OMP compresses sessions after 7 days on APFS or NTFS. Importing starts after 21 days and sends text to the configured model unless you use -x. Originals stay in OMP.`)
+    .description(`${prefix}Run maintenance across all projects. By default, OMP compresses sessions after 7 days on APFS or NTFS. Importing starts after 21 days and sends text to the configured model unless you use -x. Originals stay in OMP. Afterwards, maintenance vacuums the archive when its unused space passes the [vacuum] limits.`)
     .option("-d, --older-than <days>", "Change the import age for this run, not the compression age", days)
     .addOption(preview()).addOption(noModel()).addOption(verbose()).addOption(quiet()), true)
     .action(options => runWorker("maintain", options));
@@ -450,7 +450,7 @@ for (const view of ["stats", "verify"] as const) {
 
 outputOptions(db.command("vacuum")
   .summary("Give unused space in the archive back to the disk")
-  .description("Rewrite the database without its unused pages, which deleted and replaced records leave behind. 'db stats' shows how much space is unused. Every record is kept. The rewrite needs free disk space about the size of the archive and waits for other ompa commands to finish."))
+  .description("Rewrite the database without its unused pages, which deleted and replaced records leave behind. 'db stats' shows how much space is unused. Every record is kept. The rewrite needs free disk space of up to twice the archive size and waits for other ompa commands to finish. Maintenance does this on its own once the unused space passes the limits under [vacuum] in the configuration."))
   .addHelpText("after", examples("db vacuum", "db vacuum -j"))
   .action(options => query("vacuum", options, store => store.vacuum(), true));
 

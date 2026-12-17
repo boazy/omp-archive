@@ -175,7 +175,7 @@ function date(ms: number) {
 
 const count = (n: number) => n.toLocaleString("en-US");
 const plural = (n: number, one: string, many = `${one}s`) => `${count(n)} ${n === 1 ? one : many}`;
-function size(bytes: number) {
+export function size(bytes: number) {
   if (bytes < 1024) return plural(bytes, "byte");
   const [value, unit] = bytes < 1024 ** 2 ? [bytes / 1024, "KiB"] : bytes < 1024 ** 3 ? [bytes / 1024 ** 2, "MiB"] : [bytes / 1024 ** 3, "GiB"];
   // A no-break space keeps the number and its unit on one line when wrapped.

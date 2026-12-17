@@ -1,10 +1,20 @@
 # omp-archive
 
-`ompa` saves OMP conversations into a local SQLite archive and searches them after OMP's original session files are gone.
+`ompa` automatically scans your OMP conversations and save them into a
+local SQLite archive that can be kept forever, long after OMP's original
+session files are gone.
 
-During import, a model you configure in OMP summarizes each session and extracts facts from it, such as decisions, choices, purchases, preferences and solutions. Each fact records the archived messages that support it. You can then ask a question such as "Which desk lamp did I pick?" and get the matching facts with session names, message IDs and dates, so you can read the original exchange.
+But this is not all! In addition to saving every user, assistant and advisor
+message, `ompa` uses your chosen LLM to summarize the session and extract facts
+out of it. The facts are indexed with tags, FTS index and vector embedding can
+be searched with semantic retrieval using all of the above in addition to a fast
+judge model.
 
-OMP keeps its session files when you import them. Every search command reads only the archive and never reads OMP's live sessions.
+With this powerful tool you can directly ask ompa questions like "What is the
+model of the TV I bought on Black Friday sale in 2025?" or "what was the ID of
+Jira ticket that I fixed with the bug in the circuit breaker? I remember this
+was in the fizzle-dazzle microservice" or "What options did we originally
+consider for an ingress server before we settled on haproxy?".
 
 ## Requirements
 
@@ -141,6 +151,8 @@ Exact names, error codes and setting names still match best by keyword. `message
 2. Imports sessions that have been idle for 21 days and extracts their facts.
 3. Gives unused space in the archive back to the disk once it passes the `[vacuum]` limits.
 4. Updates the semantic index, if semantic retrieval is enabled.
+
+All thresholds for backup and vacuum are configurable.
 
 Preview a run with `ompa maintain -n`. To run maintenance daily, install the job, which starts disabled, and then enable it:
 

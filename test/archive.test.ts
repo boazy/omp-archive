@@ -113,3 +113,20 @@ test("search, trace and update a branched session in place", async () => {
     expect(store.fact("1").retired).toBeNumber();
   } finally { store.close(); }
 });
+
+test("vacuum gives back the pages that a shorter re-import frees and keeps every record", async () => {
+  const store = new Store(":memory:");
+  try {
+    const long = Array.from({ length: 40 }, (_, i): Message => ({ ...question, id: EntryId.parse(`m${i}`), timestamp: i, text: `${i} `.padEnd(16000, "x") }));
+    const messages = await Promise.all(long.map(m => preserve(m, settings)));
+    store.save({ ...conversation, messages: long }, messages);
+    store.save({ ...conversation, modified: 5, messages: long.slice(0, 2) }, messages.slice(0, 2));
+    const before = store.stats();
+    expect(before.freeBytes).toBeGreaterThan(0);
+    const { before: bytes, after } = store.vacuum();
+    expect(bytes).toBe(before.bytes);
+    expect(after).toBeLessThan(bytes);
+    expect(store.verify()).toMatchObject({ sessions: 1, messages: 2, bytes: after, freeBytes: 0 });
+    expect(store.vacuum()).toEqual({ before: after, after });
+  } finally { store.close(); }
+});

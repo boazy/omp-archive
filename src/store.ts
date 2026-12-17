@@ -37,16 +37,26 @@ export interface FactFilters extends Filters {
   statuses?: string[];
 }
 
-export interface Stats {
+/** How much of the database file is in use. */
+export interface Space {
+  /** Database size in bytes. */
+  bytes: number;
+  /** Bytes in free pages that a VACUUM would give back. */
+  freeBytes: number;
+}
+
+export interface Stats extends Space {
   sessions: number;
   extracted: number;
   messages: number;
   facts: number;
   tags: number;
-  /** Database size in bytes, including committed pages still in the write-ahead log. */
-  bytes: number;
-  /** Bytes in free pages that a VACUUM would give back. */
-  freeBytes: number;
+}
+
+/** Database sizes in bytes before and after a VACUUM. */
+export interface Vacuum {
+  before: number;
+  after: number;
 }
 
 export interface SessionListing {
@@ -544,12 +554,24 @@ export class Store {
       coalesce((SELECT group_concat(tag,' ') FROM session_tags WHERE session=s.id),'') FROM sessions s WHERE s.id=?`, [session]);
   }
 
-  stats() {
-    return this.db.query<Stats, []>(`SELECT count(*) sessions, count(*) FILTER (WHERE (${extractionState})='complete') extracted,
+  stats(): Stats {
+    const counts = this.db.query<Omit<Stats, keyof Space>, []>(`SELECT count(*) sessions,
+      count(*) FILTER (WHERE (${extractionState})='complete') extracted,
       (SELECT count(*) FROM messages) messages, (SELECT count(*) FROM facts WHERE retired IS NULL) facts,
-      (SELECT count(DISTINCT tag) FROM session_tags) tags,
-      (SELECT page_count FROM pragma_page_count) * (SELECT page_size FROM pragma_page_size) bytes,
-      (SELECT freelist_count FROM pragma_freelist_count) * (SELECT page_size FROM pragma_page_size) freeBytes FROM sessions`).get()!;
+      (SELECT count(DISTINCT tag) FROM session_tags) tags FROM sessions`).get()!;
+    return { ...counts, ...this.space() };
+  }
+
+  space(): Space {
+    return this.db.query<Space, []>(`SELECT c.page_count * s.page_size bytes, f.freelist_count * s.page_size freeBytes
+      FROM pragma_page_count c, pragma_page_size s, pragma_freelist_count f`).get()!;
+  }
+
+  /** Rewrites the file without its free pages. Waits up to the busy timeout for other connections to finish. */
+  vacuum(): Vacuum {
+    const before = this.space().bytes;
+    this.db.exec("VACUUM");
+    return { before, after: this.space().bytes };
   }
 
   verify() {

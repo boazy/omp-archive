@@ -428,7 +428,7 @@ maintenanceRun(program.command("maintain"), `Shortcut for '${NAME} maintenance r
 program.commandsGroup("Manage:");
 
 const db = group(program, "db", "Check the archive database",
-  "Inspect the local archive database without changing it.", "db stats", "db coverage --by month", "db verify");
+  "Inspect the local archive database. Only 'db vacuum' changes the file, and it keeps every record.", "db stats", "db coverage --by month", "db verify", "db vacuum");
 
 outputOptions(db.command("coverage")
   .summary("Show which periods and sessions the archive holds")
@@ -447,6 +447,12 @@ for (const view of ["stats", "verify"] as const) {
     .addHelpText("after", examples(`db ${view}`, `db ${view} -j`))
     .action(options => query(view, options, store => store[view](), view === "verify"));
 }
+
+outputOptions(db.command("vacuum")
+  .summary("Give unused space in the archive back to the disk")
+  .description("Rewrite the database without its unused pages, which deleted and replaced records leave behind. 'db stats' shows how much space is unused. Every record is kept. The rewrite needs free disk space about the size of the archive and waits for other ompa commands to finish."))
+  .addHelpText("after", examples("db vacuum", "db vacuum -j"))
+  .action(options => query("vacuum", options, store => store.vacuum(), true));
 
 const embedding = group(program, "embedding", "Manage local semantic retrieval",
   "Semantic retrieval finds facts and sessions by meaning, with a model that runs on this computer. It is off until you install a model and set enabled = true under [embedding]. The index is derived from the archive, lives in the cache directory and can be deleted and rebuilt at any time. No command downloads anything except 'embedding model install'.",

@@ -6,7 +6,7 @@ import type { InstallState } from "./embed-model";
 import type { RetrievalExplain } from "./semantic";
 import type { IndexStatus } from "./semantic-index";
 import type { ArchivedMessage, ContextView, Coverage, FactDetail, FactRecord, RelatedFacts, SearchHit, SessionListing, SessionView,
-  Stats } from "./store";
+  Stats, Vacuum } from "./store";
 
 // Human-readable terminal output for query commands. Plain text only: spaces, line breaks and a few
 // box-drawing characters, so it stays readable without color.
@@ -34,6 +34,7 @@ export interface QueryResults {
   embeddingStatus: EmbeddingStatusView;
   stats: Stats;
   verify: Stats;
+  vacuum: Vacuum;
   sessions: SessionListing[];
   search: SearchHit[];
   facts: FactRecord[];
@@ -56,6 +57,9 @@ const renderers: { [C in QueryCommand]: (result: QueryResults[C], width: number)
   embeddingStatus: renderEmbeddingStatus,
   stats: renderStats,
   verify: (stats, width) => ["Integrity check passed.", "", ...renderStats(stats, width)],
+  vacuum: ({ before, after }) => [after < before
+    ? `Gave back ${size(before - after)}. The archive is now ${size(after)}.`
+    : `The archive had no unused space to give back. It is ${size(after)}.`],
   sessions: renderListing,
   search: renderHits,
   facts: renderFacts,

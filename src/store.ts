@@ -43,6 +43,10 @@ export interface Stats {
   messages: number;
   facts: number;
   tags: number;
+  /** Database size in bytes, including committed pages still in the write-ahead log. */
+  bytes: number;
+  /** Bytes in free pages that a VACUUM would give back. */
+  freeBytes: number;
 }
 
 export interface SessionListing {
@@ -543,7 +547,9 @@ export class Store {
   stats() {
     return this.db.query<Stats, []>(`SELECT count(*) sessions, count(*) FILTER (WHERE (${extractionState})='complete') extracted,
       (SELECT count(*) FROM messages) messages, (SELECT count(*) FROM facts WHERE retired IS NULL) facts,
-      (SELECT count(DISTINCT tag) FROM session_tags) tags FROM sessions`).get()!;
+      (SELECT count(DISTINCT tag) FROM session_tags) tags,
+      (SELECT page_count FROM pragma_page_count) * (SELECT page_size FROM pragma_page_size) bytes,
+      (SELECT freelist_count FROM pragma_freelist_count) * (SELECT page_size FROM pragma_page_size) freeBytes FROM sessions`).get()!;
   }
 
   verify() {

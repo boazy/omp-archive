@@ -200,14 +200,16 @@ function settingRows(group: object, prefix = ""): [string, string][] {
 }
 
 function renderStats(stats: Stats, width: number) {
+  const sizeRow: [string, string] = ["Size", stats.freeBytes ? `${size(stats.bytes)} (${size(stats.freeBytes)} unused)` : size(stats.bytes)];
   if (!stats.sessions) {
-    return ["The archive is empty.", ...wrap("Run ompa source scan to list eligible sessions, then ompa source import.", width)];
+    return ["The archive is empty.", ...wrap("Run ompa source scan to list eligible sessions, then ompa source import.", width), "", ...fields([sizeRow])];
   }
   return fields([
     ["Sessions", `${count(stats.sessions)} (${count(stats.extracted)} with extracted facts)`],
     ["Messages", count(stats.messages)],
     ["Facts", count(stats.facts)],
     ["Tags", count(stats.tags)],
+    sizeRow,
   ]);
 }
 

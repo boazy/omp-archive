@@ -118,5 +118,7 @@ test("empty results explain what to change instead of printing nothing", () => {
   expect(renderQuery("search", [])).toContain("--tag");
   expect(renderQuery("facts", [])).toContain("--no-extract");
   expect(renderQuery("sessions", [])).toContain("--tag");
-  expect(renderQuery("stats", { sessions: 0, extracted: 0, messages: 0, facts: 0, tags: 0 })).toContain("ompa source import");
+  const empty = renderQuery("stats", { sessions: 0, extracted: 0, messages: 0, facts: 0, tags: 0, bytes: 12288, freeBytes: 4096 });
+  expect(empty).toContain("ompa source import");
+  expect(empty).toContain("12\u00a0KiB (4\u00a0KiB unused)");
 });

@@ -441,8 +441,8 @@ outputOptions(db.command("coverage")
   });
 for (const view of ["stats", "verify"] as const) {
   outputOptions(db.command(view)
-    .summary(view === "stats" ? "Count sessions, messages, tags and facts" : "Check the archive for database errors")
-    .description(view === "stats" ? "Count saved messages, facts and tags. See how many sessions have summaries."
+    .summary(view === "stats" ? "Count sessions, messages, tags and facts, and show the database size" : "Check the archive for database errors")
+    .description(view === "stats" ? "Count saved messages, facts and tags. See how many sessions have summaries and how large the database is, including space in unused pages."
       : "Check the SQLite database and its references without changing the archive. A failed check returns a nonzero exit code."))
     .addHelpText("after", examples(`db ${view}`, `db ${view} -j`))
     .action(options => query(view, options, store => store[view](), view === "verify"));

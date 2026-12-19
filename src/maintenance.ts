@@ -1,6 +1,6 @@
 import { statSync, existsSync } from "node:fs";
 import { z } from "zod";
-import { compress, describeCompression } from "./compress";
+import { compress, compressedSince, compressionSkipped, describeCompression, measureSessions } from "./compress";
 import { loadSettings, paths, type Settings } from "./config";
 import { SessionId, type Complete, type SessionInfo } from "./domain";
 import { errorMessage } from "./errors";
@@ -11,6 +11,7 @@ import { preserve, type SavedMessage } from "./preserve";
 import { rebuildFacts } from "./rebuild";
 import { openEmbedder, unavailableReason } from "./embed-client";
 import { planSync, syncIndex } from "./semantic-index";
+import { MaintenanceLog, type RunLog } from "./maintenance-log";
 import { listSessions, readSession } from "./source";
 import { Store, vacuumDue } from "./store";
 import { size } from "./display";
@@ -41,8 +42,28 @@ const TITLE_WIDTH = 72;
 
 async function main() {
   const request = Request.parse(JSON.parse(process.argv[2] ?? ""));
-  const { command, text, quiet } = request;
   const settings = await loadSettings();
+  if (request.command !== "maintain" || request.dryRun) return run(request, settings);
+  // Opened first, so no maintenance changes anything without a record.
+  const log = new MaintenanceLog(paths().maintenance);
+  try {
+    const record = log.start({ archiveAfterDays: request.olderThan ?? settings.archiveAfterDays,
+      compressAfterDays: settings.compressAfterDays, extract: settings.extraction.enabled && request.extract });
+    try {
+      await run(request, settings, record);
+      record.finish();
+    } catch (error) {
+      record.finish(errorMessage(error));
+      throw error;
+    }
+  } finally {
+    log.close();
+  }
+}
+
+/** `record` is set only for maintenance that changes things; it logs what the run does as it happens. */
+async function run(request: Request, settings: Settings, record?: RunLog) {
+  const { command, text, quiet } = request;
   const dryRun = command === "scan" || command === "list" || request.dryRun;
   const infer = settings.extraction.enabled && request.extract;
   if (command === "rebuild") {
@@ -69,14 +90,27 @@ async function main() {
     return;
   }
   const days = request.olderThan ?? (command === "list" ? 0 : settings.archiveAfterDays);
+  const all = await listSessions();
   if (command === "maintain") {
-    const lines = describeCompression(await compress(settings.compressAfterDays, dryRun, text && !quiet));
+    // Compression keeps each session's path, so one listing serves both steps.
+    const idle = Date.now() - settings.compressAfterDays * DAY_MS;
+    const measured = record ? await measureSessions(all.filter(s => s.modified <= idle)) : [];
+    let compression;
+    try {
+      compression = await compress(settings.compressAfterDays, dryRun, text && !quiet);
+    } finally {
+      // OMP may have compressed files before it reported an error.
+      for (const change of await compressedSince(measured)) record?.compressed(change.info, change.compression);
+    }
+    const skipped = compressionSkipped(compression);
+    if (skipped !== undefined) record?.compressionSkipped(skipped);
+    const lines = describeCompression(compression);
     // Machine stdout carries only archive results, so the compression summary goes to stderr.
     if (text) { if (!quiet) console.log(`${lines.join("\n")}\n`); }
     else if (!quiet) console.error(lines.join("\n"));
   }
   const before = Date.now() - days * DAY_MS;
-  const sessions = (await listSessions()).filter(s => (!request.project || s.project === request.project) &&
+  const sessions = all.filter(s => (!request.project || s.project === request.project) &&
     (request.session === undefined || request.session === s.id));
   if (request.session !== undefined && !sessions.length) {
     const scope = request.project ? ` in ${oneLine(request.project)}` : "";
@@ -133,15 +167,18 @@ async function main() {
             knowledge = await extract(saved, settings.extraction.chunkBytes, complete, info.title, store!.previousFacts(info.id));
           } catch (error) {
             // The messages are saved and earlier facts stay. Only 'ompa fact rebuild --failed' retries the extraction.
-            if (!store!.current(info, false)) save();
+            const unsaved = !store!.current(info, false);
+            if (unsaved) save();
             const reason = `fact extraction failed: ${errorMessage(error)}`;
             store!.markFailed(info.id, reason);
+            record?.archived(info, "facts failed", unsaved ? saved.length : 0, reason);
             tally.factsFailed++;
             console.error(`${text ? "Could not extract facts for " : ""}${info.id}: ${clean(reason)}`);
             continue;
           }
         }
         save(knowledge, knowledge && complete && !store!.has(info.id) ? await slugAlternatives(store!, knowledge, complete) : undefined);
+        record?.archived(info, "archived", saved.length);
         tally.archived++;
         tally.messages += saved.length;
         if (text) {
@@ -151,6 +188,7 @@ async function main() {
         }
       } catch (error) {
         tally.failed++;
+        record?.archived(info, "failed", 0, errorMessage(error));
         console.error(`${text ? "Could not archive " : ""}${info.id}: ${clean(errorMessage(error))}`);
       }
     }
@@ -172,7 +210,7 @@ async function main() {
   }
   if (command === "maintain") {
     for (const step of [vacuumArchive, syncEmbeddings]) {
-      const problem = await step(settings, dryRun, text, quiet);
+      const problem = await step(settings, dryRun, text, quiet, record);
       if (problem) problems.push(problem);
     }
   }
@@ -183,7 +221,7 @@ async function main() {
  * Gives unused archive space back to the disk once it passes the [vacuum] limits. Runs after the
  * archive writes, so a busy archive only postpones it to the next run.
  */
-function vacuumArchive(settings: Settings, dryRun: boolean, text: boolean, quiet: boolean) {
+function vacuumArchive(settings: Settings, dryRun: boolean, text: boolean, quiet: boolean, record?: RunLog) {
   const { database } = paths();
   if (!settings.vacuum.auto || !existsSync(database)) return;
   let store: Store | undefined;
@@ -197,6 +235,7 @@ function vacuumArchive(settings: Settings, dryRun: boolean, text: boolean, quiet
       return;
     }
     const result = store.vacuum();
+    record?.vacuumed(result.before, result.after);
     if (text && !quiet) console.log(`Vacuumed the archive: gave back ${size(result.before - result.after)}, now ${size(result.after)}.`);
     else if (!text) console.log(JSON.stringify({ vacuum: result }));
   } catch (error) {
@@ -211,7 +250,7 @@ function vacuumArchive(settings: Settings, dryRun: boolean, text: boolean, quiet
  * committed, so a failure here never undoes an import; it is reported and the next run retries.
  * A dry run reports the plan without inference or writes.
  */
-async function syncEmbeddings(settings: Settings, dryRun: boolean, text: boolean, quiet: boolean) {
+async function syncEmbeddings(settings: Settings, dryRun: boolean, text: boolean, quiet: boolean, record?: RunLog) {
   if (!settings.embedding.enabled || !settings.embedding.index.syncOnMaintenance) return;
   const { database } = paths();
   if (!existsSync(database)) return;
@@ -227,6 +266,7 @@ async function syncEmbeddings(settings: Settings, dryRun: boolean, text: boolean
       return;
     }
     const result = await syncIndex(store, settings, { open: () => openEmbedder(settings) });
+    record?.embedded(result.embedded);
     if (text && !quiet) {
       console.log(result.upToDate ? "The semantic index is up to date."
         : `Updated the semantic index: ${count(result.embedded, "text")} embedded locally, ${result.reused} reused.`);

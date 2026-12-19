@@ -41,4 +41,4 @@ Use `ompa ask --dry-run -j 'question'` to preview retrieval, the eligible model 
 - Say when text was shortened at import and exact wording matters.
 - Missing results do not prove that something never happened. Mention the archive's coverage when the answer is "not found".
 
-Do not run `ompa maintenance`, `ompa source import`, `ompa fact rebuild` or any `ompa embedding` command other than `status` to answer a question. They change the archive or its index, can send text to a model or download files. Use `ompa help COMMAND [SUBCOMMAND]` for syntax; `-j` gives JSON even in a terminal.
+Do not run `ompa maintenance run`, `ompa maintain`, `ompa source import`, `ompa fact rebuild` or any `ompa embedding` command other than `status` to answer a question. They change the archive or its index, can send text to a model or download files. Use `ompa help COMMAND [SUBCOMMAND]` for syntax; `-j` gives JSON even in a terminal.

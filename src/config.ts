@@ -120,6 +120,8 @@ export function paths() {
   return {
     config: join(xdg("XDG_CONFIG_HOME", ".config"), "config.toml"),
     database: join(xdg("XDG_DATA_HOME", ".local/share"), "archive.sqlite"),
+    /** History of maintenance runs. Deleting it loses only that history. */
+    maintenance: join(xdg("XDG_DATA_HOME", ".local/share"), "maintenance.sqlite"),
     /** Disposable: deleting it only makes the next searches slower. Never back it up. */
     cache: join(xdg("XDG_CACHE_HOME", ".cache"), "search.sqlite"),
     /** Holds downloaded models and the derived semantic index. Both can be deleted and rebuilt. */

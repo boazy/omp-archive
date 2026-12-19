@@ -3,6 +3,7 @@ import type { BenchmarkReport } from "./benchmark";
 import type { Settings } from "./config";
 import type { EntryId, SessionId } from "./domain";
 import type { InstallState } from "./embed-model";
+import type { MaintenanceStats, RunDetail, RunStatus, RunSummary } from "./maintenance-log";
 import type { RetrievalExplain } from "./semantic";
 import type { IndexStatus } from "./semantic-index";
 import type { ArchivedMessage, ContextView, Coverage, FactDetail, FactRecord, RelatedFacts, SearchHit, SessionListing, SessionView,
@@ -15,6 +16,7 @@ import type { ArchivedMessage, ContextView, Coverage, FactDetail, FactRecord, Re
 export interface ConfigView {
   config: string;
   database: string;
+  maintenance: string;
   settings: Settings;
 }
 
@@ -46,6 +48,9 @@ export interface QueryResults {
   tree: SessionView;
   show: SessionView;
   message: ArchivedMessage & { session: SessionId };
+  maintenanceRuns: RunSummary[];
+  maintenanceRun: RunDetail;
+  maintenanceStats: MaintenanceStats;
 }
 export type QueryCommand = keyof QueryResults;
 
@@ -71,6 +76,9 @@ const renderers: { [C in QueryCommand]: (result: QueryResults[C], width: number)
   tree: renderTree,
   show: renderShow,
   message: renderMessage,
+  maintenanceRuns: renderRuns,
+  maintenanceRun: renderRun,
+  maintenanceStats: renderMaintenanceStats,
 };
 
 export function renderQuery<C extends QueryCommand>(command: C, result: QueryResults[C], width = 80): string {
@@ -186,7 +194,7 @@ export function size(bytes: number) {
 
 function renderConfig({ settings, ...files }: ConfigView) {
   return [
-    ...fields([["Config file", inline(files.config)], ["Archive", inline(files.database)]]),
+    ...fields([["Config file", inline(files.config)], ["Archive", inline(files.database)], ["Maintenance log", inline(files.maintenance)]]),
     "",
     "Settings",
     ...fields(settingRows(settings), "  "),
@@ -536,6 +544,95 @@ function renderCoverage(c: QueryResults["coverage"], width: number) {
   }
   lines.push("", ...wrap(`Sessions changed in the last ${plural(c.archiveAfterDays, "day")} and sessions never imported are not in the archive, even inside the dates above. Sessions without current facts can still be found with ompa message search.`, width));
   return lines;
+}
+
+// maintenance
+
+const runStatus: Record<RunStatus, string> = { running: "running or interrupted", completed: "completed", failed: "failed" };
+
+function duration(ms: number) {
+  const seconds = Math.round(ms / 1000);
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  return minutes < 60 ? `${minutes}m ${pad(seconds % 60)}s` : `${Math.floor(minutes / 60)}h ${pad(minutes % 60)}m`;
+}
+
+const freed = ({ before, after }: { before: number; after: number }) => `${size(before)} → ${size(after)}, ${size(before - after)} freed`;
+
+function renderRuns(runs: RunSummary[], width: number) {
+  if (!runs.length) return ["No maintenance runs recorded.", ...wrap("Each ompa maintenance run is recorded here; dry runs are not.", width)];
+  const lines = [plural(runs.length, "maintenance run")];
+  for (const r of runs) {
+    const outcome = r.finished === null ? runStatus[r.status] : `${r.status} in ${duration(r.finished - r.started)}`;
+    const parts = [
+      r.archived && `archived ${plural(r.archived, "session")} (${plural(r.messages, "message")})`,
+      r.factsFailed && `${count(r.factsFailed)} without new facts`,
+      r.archiveFailed && `${count(r.archiveFailed)} not archived`,
+      r.compressed.sessions && `compressed ${plural(r.compressed.sessions, "session")}, ${size(r.compressed.before - r.compressed.after)} freed`,
+      r.vacuum && `vacuum freed ${size(r.vacuum.before - r.vacuum.after)}`,
+    ].filter(part => typeof part === "string");
+    const done = parts.join("; ");
+    lines.push("", `#${r.id}  ${date(r.started)}  ${outcome}`,
+      ...wrap(done ? `${done[0].toUpperCase()}${done.slice(1)}.` : "Nothing changed.", width, "  "));
+    if (r.error) lines.push(...paragraph(r.error, width, "  "));
+  }
+  lines.push("", ...hint("Show a run's sessions:", "ompa maintenance show RUN", width));
+  return lines;
+}
+
+function renderRun(r: RunDetail, width: number) {
+  const c = r.compressed;
+  const lines = fields([
+    ["Run", `#${r.id}`],
+    ["Status", runStatus[r.status]],
+    ["Started", date(r.started)],
+    ["Finished", r.finished === null ? null : `${date(r.finished)}, after ${duration(r.finished - r.started)}`],
+    ["Thresholds", `compress after ${plural(r.compressAfterDays, "day")}, archive after ${plural(r.archiveAfterDays, "day")}`],
+    ["Facts", r.extract ? "extracted with the configured model" : "not extracted"],
+    ["Compressed", r.compressionSkipped !== null ? `skipped: ${inline(r.compressionSkipped)}`
+      : c.sessions ? `${plural(c.files, "file")} in ${plural(c.sessions, "session")}: ${freed(c)}` : "nothing"],
+    ["Archived", r.archived ? `${plural(r.archived, "session")}, ${plural(r.messages, "message")}` : "nothing"],
+    ["Not archived", r.archiveFailed ? plural(r.archiveFailed, "session") : null],
+    ["Vacuum", r.vacuum && freed(r.vacuum)],
+    ["Semantic index", r.embedded === null ? null : `${plural(r.embedded, "text")} embedded`],
+  ]);
+  if (r.error) lines.push("", "Error", ...paragraph(r.error, width, "  "));
+  for (const s of r.sessions) {
+    lines.push("", ...paragraph(s.title, width), `  ${inline(s.session)}  ${inline(s.project)}`);
+    if (s.archive === "archived") lines.push(`  Archived ${plural(s.messages, "message")}`);
+    else if (s.archive === "facts failed") {
+      lines.push(...paragraph(`${s.messages ? `Archived ${plural(s.messages, "message")} without new facts` : "No new facts"}: ${s.error}`, width, "  "));
+    } else if (s.archive === "failed") lines.push(...paragraph(`Not archived: ${s.error}`, width, "  "));
+    if (s.compression) lines.push(`  Compressed ${plural(s.compression.files, "file")}: ${freed(s.compression)}`);
+  }
+  return lines;
+}
+
+function renderMaintenanceStats(s: MaintenanceStats, width: number) {
+  const day = (ms: number | undefined) => ms === undefined ? null : date(ms).slice(0, 10);
+  const period: [string, string | null] = ["Period", s.since === undefined && s.until === undefined ? null
+    : `${day(s.since) ?? "the first run"} to ${day(s.until) ?? "today"}`];
+  if (!s.runs.total) {
+    return [...fields([period]), "No maintenance runs recorded.", ...wrap("Each ompa maintenance run is recorded here; dry runs are not.", width)];
+  }
+  const runs = [s.runs.completed && `${count(s.runs.completed)} completed`, s.runs.failed && `${count(s.runs.failed)} failed`,
+    s.runs.running && `${count(s.runs.running)} running or interrupted`].filter(part => typeof part === "string");
+  const c = s.compressed;
+  return fields([
+    period,
+    ["Runs", `${count(s.runs.total)} (${runs.join(", ")})`],
+    ["First run", date(s.first!)],
+    ["Last run", date(s.last!)],
+    ["Last completed", s.lastCompleted === null ? "never" : date(s.lastCompleted)],
+    ["Average time", s.averageMs === null ? null : duration(s.averageMs)],
+    ["Archived", `${plural(s.archived.sessions, "session")}, ${plural(s.archived.messages, "message")}`],
+    ["Without new facts", s.archived.factsFailed ? plural(s.archived.factsFailed, "session") : null],
+    ["Not archived", s.archived.failed ? plural(s.archived.failed, "session") : null],
+    ["Compressed", c.sessions ? `${plural(c.files, "file")} in ${plural(c.sessions, "session")}: ${freed(c)}` : "nothing"],
+    ["Vacuumed", s.vacuum.runs ? `${plural(s.vacuum.runs, "time")}, ${size(s.vacuum.freed)} freed` : "never"],
+    ["Embedded", s.embedded ? plural(s.embedded, "text") : null],
+    ["Total freed", size(c.before - c.after + s.vacuum.freed)],
+  ]);
 }
 
 // tree and show

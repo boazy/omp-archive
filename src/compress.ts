@@ -1,6 +1,10 @@
+import { lstat } from "node:fs/promises";
 import { runGcCommand, type CompressGcResult, type GcResult } from "@oh-my-pi/pi-coding-agent/cli/gc-cli";
+import { compressCandidate } from "@oh-my-pi/pi-coding-agent/cli/gc-compress";
 import { z } from "zod";
+import type { SessionInfo } from "./domain";
 import { errorMessage } from "./errors";
+import type { SessionCompression } from "./maintenance-log";
 
 const Request = z.strictObject({ days: z.int().min(0), dryRun: z.boolean(), progress: z.boolean() });
 type Request = z.infer<typeof Request>;
@@ -15,7 +19,7 @@ export type Compression =
  * Selecting only the compress phase prevents OMP's general GC defaults (including cold archival).
  */
 export async function compress(days: number, dryRun: boolean, progress: boolean): Promise<Compression> {
-  if (process.platform !== "darwin" && process.platform !== "win32") {
+  if (!supported()) {
     return { supported: false, reason: "OMP compresses sessions only on macOS and Windows" };
   }
   const request: Request = { days, dryRun, progress };
@@ -38,6 +42,65 @@ export async function compress(days: number, dryRun: boolean, progress: boolean)
     throw new Error(`OMP compression reported ${count(result.errors.length, "error")}, so no sessions were archived:\n${shown.join("\n")}`);
   }
   return { supported: true, dryRun, result };
+}
+
+const supported = () => process.platform === "darwin" || process.platform === "win32";
+
+/** Why a compression run changed nothing, when it was skipped. */
+export function compressionSkipped(compression: Compression): string | undefined {
+  return compression.supported ? compression.result.probeFailure : compression.reason;
+}
+
+/** A candidate file at selection. Compression keeps a file's size and mtime, so a change to either means it was rewritten. */
+export type Measured = { info: SessionInfo; files: { path: string; allocated: number; bytes: number; mtimeNs: bigint }[] };
+const ARTIFACTS = new Bun.Glob("**/*");
+
+/**
+ * Disk use of each session's files that compression may rewrite: the transcript and its artifacts,
+ * selected as OMP selects them. OMP reports only totals, so measuring before and after a run is how
+ * maintenance learns what each session gave back.
+ */
+export async function measureSessions(sessions: SessionInfo[]): Promise<Measured[]> {
+  if (!supported()) return [];
+  const measured: Measured[] = [];
+  for (const info of sessions) {
+    const paths = [info.file];
+    const artifacts = info.file.replace(/\.jsonl(?:\.gz)?$/, "");
+    try {
+      for await (const name of ARTIFACTS.scan({ cwd: artifacts, dot: true, onlyFiles: true })) paths.push(`${artifacts}/${name}`);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    const files: Measured["files"] = [];
+    for (const path of paths) {
+      const candidate = await compressCandidate(path).catch(() => undefined);
+      if (candidate) files.push({ path, allocated: candidate.allocated, bytes: candidate.bytes, mtimeNs: candidate.mtimeNs });
+    }
+    if (files.length) measured.push({ info, files });
+  }
+  return measured;
+}
+
+/**
+ * Sessions whose measured files now take less disk space with the same content, with their use before
+ * and after. A file that was truncated, rewritten or removed is not counted, even if it shrank.
+ */
+export async function compressedSince(measured: Measured[]): Promise<{ info: SessionInfo; compression: SessionCompression }[]> {
+  const changed: { info: SessionInfo; compression: SessionCompression }[] = [];
+  for (const { info, files } of measured) {
+    const compression: SessionCompression = { files: 0, before: 0, after: 0 };
+    for (const file of files) {
+      const stat = await lstat(file.path, { bigint: true }).catch(() => undefined);
+      if (!stat || Number(stat.size) !== file.bytes || stat.mtimeNs !== file.mtimeNs) continue;
+      const allocated = Number(stat.blocks) * 512;
+      if (allocated >= file.allocated) continue;
+      compression.files++;
+      compression.before += file.allocated;
+      compression.after += allocated;
+    }
+    if (compression.files) changed.push({ info, compression });
+  }
+  return changed;
 }
 
 /** Human-readable lines that summarize a compression run. */

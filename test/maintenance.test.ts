@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -20,6 +20,15 @@ async function sandbox(title: string, extra: Record<string, string> = {}) {
   return {
     home,
     database: join(home, "data/omp-archive/archive.sqlite"),
+    log: join(home, "data/omp-archive/maintenance.sqlite"),
+    /** Runs `ompa` itself and parses its JSON output. */
+    cli(...args: string[]) {
+      const result = Bun.spawnSync([process.execPath, "--no-env-file", join(import.meta.dir, "../src/cli.ts"), ...args, "-j"], {
+        env, cwd: home, stdout: "pipe", stderr: "pipe", timeout: 15000,
+      });
+      if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+      return JSON.parse(result.stdout.toString());
+    },
     run(request: Record<string, unknown> | string) {
       const payload = typeof request === "string" ? request
         : JSON.stringify({ dryRun: false, extract: false, text: false, olderThan: 0, ...request });
@@ -70,6 +79,48 @@ test("maintenance updates an enabled semantic index after archiving, and a failu
   const db = new Database(broken.database, { readonly: true });
   expect(db.query("SELECT count(*) n FROM sessions").get()).toEqual({ n: 1 });
   db.close();
+  const [run] = broken.cli("maintenance", "list");
+  expect(run).toMatchObject({ status: "failed", archived: 1, embedded: null });
+  expect(run.error).toContain("The semantic index was not updated");
+}, 60000);
+
+test("maintenance records each run and the sessions it archived; dry runs are not recorded", async () => {
+  using box = await sandbox("A fixture");
+  expect(box.cli("maintenance", "list")).toEqual([]);
+  expect(box.cli("maintenance", "stats").runs.total).toBe(0);
+  expect(box.run({ command: "maintain", dryRun: true }).code).toBe(0);
+  expect(existsSync(box.log)).toBe(false);
+  expect(box.run({ command: "maintain" }).code).toBe(0);
+  expect(box.run({ command: "maintain" }).code).toBe(0);
+
+  const runs = box.cli("maintenance", "list");
+  expect(runs.map((r: { id: number; status: string; archived: number; messages: number }) => [r.id, r.status, r.archived, r.messages]))
+    .toEqual([[2, "completed", 0, 0], [1, "completed", 1, 1]]);
+  expect(runs[1]).toMatchObject({ archiveAfterDays: 0, compressAfterDays: 7, extract: false, error: null });
+  expect(runs[1].finished).toBeGreaterThanOrEqual(runs[1].started);
+  expect(box.cli("maintenance", "show", "1").sessions).toEqual([{ session: id, project: "/example", title: "A fixture", archive: "archived",
+    messages: 1, error: null, compression: null }]);
+  expect(box.cli("maintenance", "stats")).toMatchObject({ runs: { total: 2, completed: 2 }, archived: { sessions: 1, messages: 1 } });
+  expect(box.cli("maintenance", "list", "--until", "yesterday")).toEqual([]);
+  expect(() => box.cli("maintenance", "show", "3")).toThrow("No maintenance run 3");
+  expect(() => box.cli("maintenance", "show", "x")).toThrow("Invalid run");
+}, 60000);
+
+test.skipIf(process.platform !== "darwin")("maintenance records what OMP's compression saved for each session", async () => {
+  using box = await sandbox("A fixture");
+  const transcript = join(box.home, "agent/sessions/--example--", `2026-02-16T10-20-30-000Z_${id}.jsonl`);
+  const artifact = join(transcript.slice(0, -".jsonl".length), "artifact.log");
+  await Bun.write(artifact, "a compressible line of session output\n".repeat(8192));
+  const idle = new Date("2026-02-16T10:20:30.000Z");
+  for (const file of [artifact, transcript]) utimesSync(file, idle, idle);
+  expect(box.run({ command: "maintain" }).code).toBe(0);
+  const run = box.cli("maintenance", "show", "1");
+  expect(run.compressionSkipped).toBeNull();
+  const [session] = run.sessions;
+  expect(session).toMatchObject({ session: id, archive: "archived", compression: { files: 1 } });
+  expect(session.compression.before).toBeGreaterThanOrEqual(8192 * 38);
+  expect(session.compression.after).toBeLessThan(session.compression.before / 4);
+  expect(Bun.file(artifact).size).toBe(8192 * 38);
 }, 60000);
 
 test("maintenance vacuums the archive only once its unused space passes both limits", async () => {
@@ -93,6 +144,7 @@ test("maintenance vacuums the archive only once its unused space passes both lim
   expect(vacuumed.code).toBe(0);
   const { before, after } = JSON.parse(vacuumed.out).vacuum;
   expect(after).toBeLessThan(before - 512 * 1024);
+  expect(box.cli("maintenance", "list")[0].vacuum).toEqual({ before, after });
   expect(box.run({ command: "maintain", text: true }).out).not.toContain("Vacuumed");
 }, 30000);
 
@@ -144,7 +196,10 @@ test("an archive in an obsolete format is reported, never upgraded or replaced",
     expect(result.err).toContain("format 2");
   }
   expect(readFileSync(box.database).equals(before)).toBe(true);
-  expect(readdirSync(join(box.database, ".."))).toEqual(["archive.sqlite"]);
+  expect(readdirSync(join(box.database, "..")).sort()).toEqual(["archive.sqlite", "maintenance.sqlite"]);
+  const [run] = box.cli("maintenance", "list");
+  expect(run.status).toBe("failed");
+  expect(run.error).toContain("format 2");
 }, 60000);
 
 test("invalid requests fail with one short message", async () => {

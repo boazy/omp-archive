@@ -18,6 +18,7 @@ import { EntryId, type Message, SessionId } from "./domain";
 import { errorMessage } from "./errors";
 import { examples, group, NAME, program, runCli } from "./help";
 import { DailyTime, runJob } from "./job";
+import { MaintenanceLog, RunId } from "./maintenance-log";
 import { installSkill, skillStatus, uninstallSkill } from "./skill";
 import { Store } from "./store";
 
@@ -417,10 +418,40 @@ function maintenanceRun(cmd: Command, prefix = "") {
     .action(options => runWorker("maintain", options));
 }
 
-const maintenance = group(program, "maintenance", "Run scheduled maintenance by hand",
-  `Run the same work as the scheduled job. '${NAME} maintain' is a shortcut for '${NAME} maintenance run'.`,
-  "maintenance run -n");
+const maintenance = group(program, "maintenance", "Run maintenance and review past runs",
+  `Run the same work as the scheduled job, and review what earlier runs did. '${NAME} maintain' is a shortcut for '${NAME} maintenance run'. Every run except a dry run is recorded in a maintenance log next to the archive: the sessions it archived or compressed and the disk space it gave back.`,
+  "maintenance run -n", "maintenance list", "maintenance stats --since 30d");
 maintenanceRun(maintenance.command("run")).addHelpText("after", examples("maintenance run -n", "maintenance run --no-extract"));
+
+/** Reads the maintenance log. Before the first run there is no file, which reads as an empty log. */
+function readLog<C extends QueryCommand>(view: C, options: Output, read: (log: MaintenanceLog) => QueryResults[C]) {
+  const { maintenance: file } = paths();
+  const log = existsSync(file) ? new MaintenanceLog(file, true) : new MaintenanceLog(":memory:");
+  try { print(view, read(log), options); } finally { log.close(); }
+}
+
+outputOptions(dated(maintenance.command("list")
+  .summary("List maintenance runs, newest first")
+  .description("List recorded maintenance runs with their status, duration, the sessions they archived and compressed, and the disk space they gave back. Dates apply to each run's start.")
+  .addOption(limit())))
+  .addHelpText("after", examples("maintenance list", "maintenance list --since 7d", "maintenance list -l 5 -j"))
+  .action(options => readLog("maintenanceRuns", options, log => log.runs({ ...dateRange(options.since, options.until), limit: options.limit })));
+
+outputOptions(maintenance.command("show")
+  .summary("Show one maintenance run and its sessions")
+  .description("Show a run's settings and outcome, then every session it archived or compressed: messages saved, failures, and each session's disk use before and after compression.")
+  .argument("<run>", "Run number from 'maintenance list'", value => {
+    try { return RunId.parse(value); } catch (error) { throw new InvalidArgumentError(errorMessage(error)); }
+  }))
+  .addHelpText("after", examples("maintenance show 12", "maintenance show 12 -j"))
+  .action((run, options) => readLog("maintenanceRun", options, log => log.run(run)));
+
+outputOptions(dated(maintenance.command("stats")
+  .summary("Summarize maintenance runs")
+  .description("Count runs by status and total what they did: sessions and messages archived, failures, files compressed, disk space freed by compression and vacuuming, and texts embedded. A session archived again after it changed counts once per run. Dates apply to each run's start.")))
+  .addHelpText("after", examples("maintenance stats", "maintenance stats --since 4w", "maintenance stats -j"))
+  .action(options => readLog("maintenanceStats", options, log => log.stats(dateRange(options.since, options.until))));
+
 maintenanceRun(program.command("maintain"), `Shortcut for '${NAME} maintenance run'. `)
   .summary(`Shortcut for '${NAME} maintenance run'`)
   .addHelpText("after", examples("maintain -n", "maintain --no-extract"));

@@ -164,6 +164,14 @@ ompa job status
 
 Scheduled runs send message text to the extraction model configured under `[extraction]`. Set `extraction.enabled = false` to archive messages without facts.
 
+Every run except a dry run is recorded in a separate maintenance log: when it ran, whether it completed, which sessions it archived or compressed, and how much disk space compression saved for each session. Vacuuming and semantic index updates are recorded for the run as a whole.
+
+```sh
+ompa maintenance list              # recent runs, newest first
+ompa maintenance show 12           # one run, session by session
+ompa maintenance stats --since 30d # totals: runs, sessions, messages, space freed
+```
+
 A failed fact extraction keeps the archived messages and any earlier facts. Maintenance does not retry it. Run `ompa fact rebuild --failed` to retry, or `ompa fact rebuild --outdated` to extract facts again for sessions archived with an older extraction version.
 
 ## Using the archive from OMP
@@ -204,6 +212,7 @@ The template that `config edit` creates lists every setting.
 |---|---|---|
 | `~/.config/omp-archive/config.toml` | Settings | Yes; defaults apply |
 | `~/.local/share/omp-archive/archive.sqlite` | The archive | **No**; back it up |
+| `~/.local/share/omp-archive/maintenance.sqlite` | History of maintenance runs | Yes; only the history is lost |
 | `~/.cache/omp-archive/search.sqlite` | Cached model judgments; hashes and IDs only, no question or fact text | Yes; `ompa cache clear` |
 | `~/.cache/omp-archive/` (other files) | Embedding models and the semantic index | Yes; reinstall and resync |
 
@@ -214,7 +223,7 @@ The template that `config edit` creates lists every setting.
 | Group | Commands |
 |---|---|
 | Search | `ask`, `context`, `session list/search/show/tree`, `message search/show`, `fact list/search/show/related/rebuild` |
-| Import | `source list/scan/import/compress`, `maintenance run`, `maintain` |
+| Import | `source list/scan/import/compress`, `maintenance run/list/show/stats`, `maintain` |
 | Manage | `db`, `embedding`, `cache`, `benchmark`, `job`, `config`, `skill` |
 
 Run `ompa help COMMAND [SUBCOMMAND]`, or add `-h` to any command, for its options and examples.
